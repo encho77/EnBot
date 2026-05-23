@@ -6,33 +6,32 @@ import os
 import random
 import sqlite3
 import time
-from collections import defaultdict
 from threading import Thread
 
 import discord
-from discord.ext import commands, tasks
-from flask import Flask, jsonify
-
-# matplotlib 관련 import
 import matplotlib
-matplotlib.use('Agg')  # GUI 백엔드 대신 Agg 사용 (서버 환경 필수)
+matplotlib.use("Agg")  # 헤드리스 환경용 (GUI 없음)
 import matplotlib.pyplot as plt
-import matplotlib.font_manager as fm
-from matplotlib.dates import DateFormatter
 import matplotlib.dates as mdates
+from discord.ext import commands
+from flask import Flask, jsonify
 
 # ================== CONFIG ==================
 TOKEN           = os.getenv("TOKEN")
 DAILY_MONEY     = 500_000   # 출석 보상
 SALARY_AMOUNT   = 100_000   # 월급
 SALARY_COOLDOWN = 10        # 월급 쿨타임(초)
+MAX_AMOUNT      = 10_000_000_000  # 입력 가능 최대 금액 (100억)
 
-# 관리자 ID 설정
-OWNER_IDS = {
+# 관리자 ID (Render 환경변수 OWNER_ID=1234,5678 형식)
+OWNER_IDS: set[int] = {
     int(x.strip())
     for x in os.getenv("OWNER_ID", "").split(",")
     if x.strip().isdigit()
 }
+
+def is_owner(uid: int) -> bool:
+    return uid in OWNER_IDS
 
 salary_cd: dict[int, float] = {}
 
@@ -89,19 +88,20 @@ def init_db():
         buy_price INTEGER,
         PRIMARY KEY (uid, stock)
     )""")
-    # 관리자 로그
+    # 주가 히스토리 (그래프용)
+    cur.execute("""CREATE TABLE IF NOT EXISTS stock_history (
+        id        INTEGER PRIMARY KEY AUTOINCREMENT,
+        name      TEXT,
+        price     INTEGER,
+        recorded_at INTEGER  -- unix timestamp
+    )""")
+    # 관리자 조작 로그
     cur.execute("""CREATE TABLE IF NOT EXISTS admin_logs (
         id         INTEGER PRIMARY KEY AUTOINCREMENT,
         admin_id   INTEGER,
         target_id  INTEGER,
         action     TEXT,
         amount     INTEGER,
-        created_at INTEGER
-    )""")
-    # 주식 히스토리
-    cur.execute("""CREATE TABLE IF NOT EXISTS stock_history (
-        stock      TEXT,
-        price      INTEGER,
         created_at INTEGER
     )""")
     conn.commit()
@@ -116,6 +116,13 @@ def init_db():
     }
     for name, price in DEFAULT_STOCKS.items():
         cur.execute("INSERT OR IGNORE INTO stocks VALUES (?,?)", (name, price))
+        # 히스토리가 없는 종목만 초기값 기록
+        cur.execute("SELECT COUNT(*) FROM stock_history WHERE name=?", (name,))
+        if cur.fetchone()[0] == 0:
+            cur.execute(
+                "INSERT INTO stock_history (name, price, recorded_at) VALUES (?,?,?)",
+                (name, price, int(time.time()))
+            )
     conn.commit()
 
 # ================== EMBED HELPERS ==================
@@ -138,36 +145,20 @@ def _e(title, desc="", color=0x5865F2, footer="경제·주식 시스템"):
 def ok(t, d=""):  return _e(f"✅  {t}", d, C["green"])
 def err(t, d=""): return _e(f"❌  {t}", d, C["red"])
 
-# ================== OWNER CHECK ==================
-def is_owner(user_id: int) -> bool:
-    return user_id in OWNER_IDS
+# ================== ADMIN HELPERS ==================
+def admin_deny_embed():
+    return _e("🚫  권한 없음",
+              "이 명령어는 **봇 오너**만 사용할 수 있습니다.\n"
+              "Render 환경변수 `OWNER_ID` 를 확인하세요.",
+              C["red"], "관리자 시스템")
 
-async def check_owner_interaction(interaction: discord.Interaction) -> bool:
-    if not is_owner(interaction.user.id):
-        await interaction.response.send_message(
-            embed=err("권한 부족", "관리자만 사용할 수 있는 명령어입니다."), ephemeral=True
-        )
-        return False
-    return True
-
-async def check_owner_context(ctx: commands.Context) -> bool:
-    if not is_owner(ctx.author.id):
-        await ctx.send(embed=err("권한 부족", "관리자만 사용할 수 있는 명령어입니다."))
-        return False
-    return True
-
-# ================== LOG FUNCTION ==================
-def log_admin_action(admin_id: int, target_id: int, action: str, amount: int = 0):
-    try:
-        now = int(time.time())
-        cur.execute(
-            "INSERT INTO admin_logs (admin_id, target_id, action, amount, created_at) VALUES (?,?,?,?,?)",
-            (admin_id, target_id, action, amount, now)
-        )
-        conn.commit()
-        print(f"[ADMIN LOG] Admin:{admin_id} | Target:{target_id} | Action:{action} | Amount:{amount}")
-    except Exception as e:
-        print(f"[ERROR] Failed to log admin action: {e}")
+def write_log(admin_id: int, target_id: int | None, action: str, amount: int | None = None):
+    cur.execute(
+        "INSERT INTO admin_logs (admin_id, target_id, action, amount, created_at) VALUES (?,?,?,?,?)",
+        (admin_id, target_id, action, amount, int(time.time()))
+    )
+    conn.commit()
+    print(f"[관리자] {action} | admin={admin_id} target={target_id} amount={amount}")
 
 # ================== ECONOMY FUNCTIONS ==================
 def eco_get(uid: int) -> int:
@@ -249,57 +240,49 @@ def stock_sell(uid: int, stock: str, amount: int) -> tuple[bool, str | int]:
     conn.commit()
     return True, total
 
+def restore_default_stocks():
+    """주식 초기화 시 기본 종목 복원"""
+    DEFAULT_STOCKS = {
+        "Pollux전자": 10_000,
+        "Qua게임즈":  50_000,
+        "냥냥코인":    1_000,
+        "디코테크":   75_000,
+        "Render엔터": 30_000,
+    }
+    for name, price in DEFAULT_STOCKS.items():
+        cur.execute("INSERT OR IGNORE INTO stocks VALUES (?,?)", (name, price))
+        cur.execute("SELECT COUNT(*) FROM stock_history WHERE name=?", (name,))
+        if cur.fetchone()[0] == 0:
+            cur.execute(
+                "INSERT INTO stock_history (name, price, recorded_at) VALUES (?,?,?)",
+                (name, price, int(time.time()))
+            )
+    conn.commit()
+
 # ================== 자동 주가 변동 루프 ==================
 async def stock_loop():
     await bot.wait_until_ready()
     while not bot.is_closed():
-        await asyncio.sleep(60)  # 1분마다 변동
-        try:
-            cur.execute("SELECT name, price FROM stocks")
-            for name, old_price in cur.fetchall():
-                # 5% 확률로 급등/급락 (-10% ~ +10%)
-                event_text = ""
-                if random.random() < 0.05:
-                    pct = random.uniform(-10.0, 10.0)
-                    if pct > 0:
-                        event_text = "[급등]"
-                    else:
-                        event_text = "[급락]"
-                else:
-                    pct = random.uniform(-2.0, 2.0)
-                
-                new_price = max(1, int(old_price * (1 + pct / 100)))
-                stock_set_price(name, new_price)
-                
-                # 주식 히스토리 저장
-                now = int(time.time())
-                cur.execute(
-                    "INSERT INTO stock_history (stock, price, created_at) VALUES (?,?,?)",
-                    (name, new_price, now)
+        await asyncio.sleep(300)  # 5분마다 변동
+        now = int(time.time())
+        cur.execute("SELECT name, price FROM stocks")
+        for name, old_price in cur.fetchall():
+            pct       = random.uniform(-3.0, 3.0)
+            new_price = max(1, int(old_price * (1 + pct / 100)))
+            stock_set_price(name, new_price)
+            # 히스토리 기록 (최근 288개 = 24시간치 유지)
+            cur.execute(
+                "INSERT INTO stock_history (name, price, recorded_at) VALUES (?,?,?)",
+                (name, new_price, now)
+            )
+            cur.execute("""
+                DELETE FROM stock_history WHERE id IN (
+                    SELECT id FROM stock_history WHERE name=?
+                    ORDER BY recorded_at DESC LIMIT -1 OFFSET 288
                 )
-                conn.commit()
-                
-                log_msg = f"[주가변동] {name}: {old_price:,} → {new_price:,} ({pct:+.2f}%) {event_text}"
-                if event_text:
-                    print(f"\033[93m{log_msg}\033[0m")  # 노란색 강조
-                else:
-                    print(log_msg)
-        except Exception as e:
-            print(f"[ERROR] Stock loop error: {e}")
-
-# ================== 주식 히스토리 정리 루프 ==================
-async def cleanup_history_loop():
-    await bot.wait_until_ready()
-    while not bot.is_closed():
-        await asyncio.sleep(3600)  # 1시간마다 정리
-        try:
-            now = int(time.time())
-            seven_days_ago = now - 604800
-            cur.execute("DELETE FROM stock_history WHERE created_at < ?", (seven_days_ago,))
+            """, (name,))
             conn.commit()
-            print("[정리] 7일 이상 지난 주가 기록 삭제 완료")
-        except Exception as e:
-            print(f"[ERROR] Cleanup error: {e}")
+            print(f"[주가변동] {name}: {old_price:,} → {new_price:,} ({pct:+.2f}%)")
 
 # ================== 홀짝 버튼 View ==================
 class OddEvenView(discord.ui.View):
@@ -442,6 +425,124 @@ async def cmd_money_rank(itx: discord.Interaction):
 
 # ── 주식 ──
 
+# ── 그래프 생성 헬퍼 ──
+def make_stock_chart(stock_name: str) -> io.BytesIO | None:
+    """주어진 종목의 히스토리로 차트를 그려 BytesIO 반환. 데이터 없으면 None."""
+    cur.execute(
+        "SELECT price, recorded_at FROM stock_history WHERE name=? ORDER BY recorded_at ASC",
+        (stock_name,)
+    )
+    rows = cur.fetchall()
+    if len(rows) < 2:
+        return None
+
+    prices = [r[0] for r in rows]
+    times  = [datetime.datetime.utcfromtimestamp(r[1]) for r in rows]
+
+    # 색상: 시작 대비 현재가 상승이면 초록, 하락이면 빨강
+    line_color  = "#2ECC71" if prices[-1] >= prices[0] else "#E74C3C"
+    fill_color  = "#2ECC7130" if prices[-1] >= prices[0] else "#E74C3C30"
+
+    fig, ax = plt.subplots(figsize=(10, 4))
+    fig.patch.set_facecolor("#2B2D31")   # Discord 다크모드 배경
+    ax.set_facecolor("#2B2D31")
+
+    ax.plot(times, prices, color=line_color, linewidth=2.0, zorder=3)
+    ax.fill_between(times, prices, min(prices), color=fill_color, zorder=2)
+
+    # 현재가 마커
+    ax.scatter([times[-1]], [prices[-1]], color=line_color, s=60, zorder=4)
+    ax.annotate(
+        f"{prices[-1]:,}원",
+        xy=(times[-1], prices[-1]),
+        xytext=(6, 4), textcoords="offset points",
+        color="white", fontsize=9, fontweight="bold"
+    )
+
+    # 축 스타일
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d %H:%M"))
+    fig.autofmt_xdate(rotation=30, ha="right")
+    ax.tick_params(colors="white", labelsize=8)
+    for spine in ax.spines.values():
+        spine.set_edgecolor("#3F4147")
+
+    ax.yaxis.set_major_formatter(
+        plt.FuncFormatter(lambda x, _: f"{int(x):,}원")
+    )
+    ax.yaxis.label.set_color("white")
+    ax.grid(color="#3F4147", linestyle="--", linewidth=0.5, alpha=0.7)
+
+    # 변동률
+    change_pct = (prices[-1] - prices[0]) / prices[0] * 100
+    sign = "▲" if change_pct >= 0 else "▼"
+    ax.set_title(
+        f"{stock_name}  {sign} {abs(change_pct):.2f}%",
+        color="white", fontsize=13, fontweight="bold", pad=10
+    )
+
+    plt.tight_layout()
+    buf = io.BytesIO()
+    plt.savefig(buf, format="png", dpi=130, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    return buf
+
+# ── 그래프용 종목 드롭다운 ──
+class GraphSelectMenu(discord.ui.Select):
+    def __init__(self):
+        cur.execute("SELECT name, price FROM stocks ORDER BY name")
+        rows = cur.fetchall()
+        options = [
+            discord.SelectOption(label=name, description=f"현재가: {price:,}원", emoji="📊")
+            for name, price in rows
+        ]
+        super().__init__(placeholder="그래프를 볼 종목을 선택하세요", options=options,
+                         min_values=1, max_values=1)
+
+    async def callback(self, itx: discord.Interaction):
+        await itx.response.defer(ephemeral=True)
+        stock_name = self.values[0]
+        buf = make_stock_chart(stock_name)
+        if buf is None:
+            return await itx.followup.send(
+                embed=_e("📊  데이터 부족",
+                         f"**{stock_name}** 의 히스토리가 아직 부족합니다.\n"
+                         "5분마다 데이터가 쌓이니 잠시 후 다시 시도해주세요.", C["blue"]),
+                ephemeral=True
+            )
+        cur.execute(
+            "SELECT price, recorded_at FROM stock_history WHERE name=? ORDER BY recorded_at ASC",
+            (stock_name,)
+        )
+        rows = cur.fetchall()
+        prices    = [r[0] for r in rows]
+        first_t   = datetime.datetime.utcfromtimestamp(rows[0][1]).strftime("%m/%d %H:%M")
+        last_t    = datetime.datetime.utcfromtimestamp(rows[-1][1]).strftime("%m/%d %H:%M")
+        change    = prices[-1] - prices[0]
+        change_pc = change / prices[0] * 100
+        sign      = "▲" if change >= 0 else "▼"
+        color     = C["green"] if change >= 0 else C["red"]
+
+        e = discord.Embed(title=f"📊  {stock_name} 주가 차트", color=color,
+                          timestamp=datetime.datetime.utcnow())
+        e.add_field(name="💰  현재가",  value=f"`{prices[-1]:,}원`",              inline=True)
+        e.add_field(name="📉  시작가",  value=f"`{prices[0]:,}원`",               inline=True)
+        e.add_field(name="📈  변동",    value=f"`{sign} {abs(change):,}원 ({change_pc:+.2f}%)`", inline=True)
+        e.add_field(name="⬆️  최고가",  value=f"`{max(prices):,}원`",             inline=True)
+        e.add_field(name="⬇️  최저가",  value=f"`{min(prices):,}원`",             inline=True)
+        e.add_field(name="📅  기간",    value=f"`{first_t} ~ {last_t}`",          inline=True)
+        e.set_image(url="attachment://chart.png")
+        e.set_footer(text=f"데이터: {len(rows)}개 | 5분 간격")
+
+        await itx.followup.send(
+            embed=e, file=discord.File(buf, filename="chart.png"), ephemeral=True
+        )
+
+class GraphSelectView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=60)
+        self.add_item(GraphSelectMenu())
+
 # ── 수량 입력 모달 ──
 class StockAmountModal(discord.ui.Modal):
     수량 = discord.ui.TextInput(
@@ -511,37 +612,6 @@ class StockSelectView(discord.ui.View):
         super().__init__(timeout=60)
         self.add_item(StockSelectMenu(action))
 
-# ── 주식 그래프 기간 선택 드롭다운 ──
-class GraphPeriodSelect(discord.ui.Select):
-    def __init__(self, stock_name: str):
-        self.stock_name = stock_name
-        options = [
-            discord.SelectOption(label="최근 1시간", value="1h", emoji="⏱️"),
-            discord.SelectOption(label="최근 6시간", value="6h", emoji="🕕"),
-            discord.SelectOption(label="최근 24시간", value="24h", emoji="📅"),
-        ]
-        super().__init__(placeholder="조회할 기간을 선택하세요", options=options, min_values=1, max_values=1)
-
-    async def callback(self, itx: discord.Interaction):
-        period = self.values[0]
-        await itx.response.defer(ephemeral=True)
-        
-        try:
-            file, embed = await generate_stock_graph(self.stock_name, period)
-            if file:
-                await itx.followup.send(embed=embed, file=file, ephemeral=True)
-            else:
-                await itx.followup.send(embed=embed, ephemeral=True)
-        except Exception as e:
-            await itx.followup.send(
-                embed=err("그래프 생성 오류", f"오류가 발생했습니다: {e}"), ephemeral=True
-            )
-
-class GraphPeriodView(discord.ui.View):
-    def __init__(self, stock_name: str):
-        super().__init__(timeout=60)
-        self.add_item(GraphPeriodSelect(stock_name))
-
 # ── 메인 주식 패널 버튼 ──
 class StockPanelView(discord.ui.View):
     def __init__(self):
@@ -552,7 +622,7 @@ class StockPanelView(discord.ui.View):
         rows = cur.fetchall()
         desc = "\n".join(f"📈 **{name}** ─ `{price:,}원`" for name, price in rows)
         e = _e("📊  주식 시장", desc, C["blue"])
-        e.set_footer(text="1분마다 시세가 자동으로 변동됩니다.")
+        e.set_footer(text="5분마다 시세가 자동으로 변동됩니다.")
         return e
 
     @discord.ui.button(label="구매", emoji="📈", style=discord.ButtonStyle.success)
@@ -564,6 +634,7 @@ class StockPanelView(discord.ui.View):
 
     @discord.ui.button(label="판매", emoji="💸", style=discord.ButtonStyle.danger)
     async def sell_btn(self, itx: discord.Interaction, _: discord.ui.Button):
+        # 보유 종목이 있는지 먼저 확인
         cur.execute("SELECT stock FROM portfolio WHERE uid=?", (itx.user.id,))
         if not cur.fetchone():
             return await itx.response.send_message(
@@ -627,35 +698,6 @@ class StockPanelView(discord.ui.View):
             embed=_e("🏆  주식 자산 랭킹 TOP 10", desc, C["orange"]), ephemeral=True
         )
 
-    @discord.ui.button(label="그래프", emoji="📊", style=discord.ButtonStyle.secondary)
-    async def graph_btn(self, itx: discord.Interaction, _: discord.ui.Button):
-        cur.execute("SELECT name FROM stocks ORDER BY name")
-        rows = cur.fetchall()
-        options = [
-            discord.SelectOption(label=name, emoji="📈")
-            for (name,) in rows
-        ]
-        if not options:
-            return await itx.response.send_message(
-                embed=err("종목 없음", "현재 거래 가능한 종목이 없습니다."), ephemeral=True
-            )
-        
-        class GraphStockSelect(discord.ui.Select):
-            def __init__(self):
-                super().__init__(placeholder="그래프를 볼 종목을 선택하세요", options=options, min_values=1, max_values=1)
-            async def callback(self, sel_itx: discord.Interaction):
-                await sel_itx.response.send_message(
-                    embed=_e("📊  기간 선택", f"**{self.values[0]}**의 그래프를 조회할 기간을 선택하세요.", C["blue"]),
-                    view=GraphPeriodView(self.values[0]), ephemeral=True
-                )
-        
-        view = discord.ui.View(timeout=60)
-        view.add_item(GraphStockSelect())
-        await itx.response.send_message(
-            embed=_e("📊  종목 선택", "그래프를 조회할 종목을 선택하세요.", C["blue"]),
-            view=view, ephemeral=True
-        )
-
     @discord.ui.button(label="🔄 새로고침", style=discord.ButtonStyle.secondary)
     async def refresh_btn(self, itx: discord.Interaction, _: discord.ui.Button):
         await itx.response.edit_message(embed=self._market_embed(), view=self)
@@ -665,659 +707,70 @@ async def cmd_stock_panel(itx: discord.Interaction):
     view = StockPanelView()
     await itx.response.send_message(embed=view._market_embed(), view=view)
 
-@bot.tree.command(name="주식그래프", description="주식 가격 변동 그래프를 확인합니다.")
-async def cmd_stock_graph_slash(itx: discord.Interaction, 종목: str):
-    try:
-        if not stock_price(종목):
-            return await itx.response.send_message(
-                embed=err("종목 오류", f"'{종목}' 종목을 찾을 수 없습니다."), ephemeral=True
-            )
-        await itx.response.send_message(
-            embed=_e("📊  기간 선택", f"**{종목}**의 그래프를 조회할 기간을 선택하세요.", C["blue"]),
-            view=GraphPeriodView(종목), ephemeral=True
-        )
-    except Exception as e:
-        await itx.response.send_message(
-            embed=err("오류", f"그래프 조회 중 오류가 발생했습니다: {e}"), ephemeral=True
-        )
+# prefix — 주식목록은 텍스트로도 볼 수 있게 유지, 구매/판매는 패널 안내
+@bot.command(name="주식", aliases=["stocks", "주식목록"])
+async def pfx_stock(ctx: commands.Context):
+    view = StockPanelView()
+    await ctx.send(embed=view._market_embed(), view=view)
 
-# ================== 관리자 패널 (UI) ==================
+@bot.command(name="주식구매", aliases=["buy"])
+async def pfx_stock_buy(ctx: commands.Context):
+    await ctx.send(embed=_e("📈  주식 구매", "`/주식` 또는 `!주식` 명령어로 패널을 열고 **구매** 버튼을 눌러주세요!", C["blue"]))
 
-class AdminMoneyManageView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=180)
-        self.action = None
+@bot.command(name="주식판매", aliases=["sell"])
+async def pfx_stock_sell(ctx: commands.Context):
+    await ctx.send(embed=_e("💸  주식 판매", "`/주식` 또는 `!주식` 명령어로 패널을 열고 **판매** 버튼을 눌러주세요!", C["blue"]))
 
-    @discord.ui.select(
-        placeholder="💰 돈 관리 작업을 선택하세요",
-        options=[
-            discord.SelectOption(label="돈 추가", value="add", emoji="💸"),
-            discord.SelectOption(label="돈 차감", value="remove", emoji="📉"),
-            discord.SelectOption(label="돈 설정", value="set", emoji="⚙️"),
-        ]
+@bot.command(name="내주식", aliases=["portfolio"])
+async def pfx_my_stock(ctx: commands.Context):
+    cur.execute(
+        "SELECT stock, amount, buy_price FROM portfolio WHERE uid=? ORDER BY stock",
+        (ctx.author.id,)
     )
-    async def money_action_select(self, itx: discord.Interaction, select: discord.ui.Select):
-        self.action = select.values[0]
-        await itx.response.send_modal(AdminMoneyModal(self.action))
-
-    @discord.ui.button(label="전체 지급", emoji="💰", style=discord.ButtonStyle.success)
-    async def give_all_btn(self, itx: discord.Interaction, _: discord.ui.Button):
-        await itx.response.send_modal(AdminMoneyAllModal("give"))
-
-    @discord.ui.button(label="전체 차감", emoji="💸", style=discord.ButtonStyle.danger)
-    async def take_all_btn(self, itx: discord.Interaction, _: discord.ui.Button):
-        await itx.response.send_modal(AdminMoneyAllModal("take"))
-
-class AdminMoneyModal(discord.ui.Modal):
-    amount = discord.ui.TextInput(label="금액", placeholder="금액을 입력하세요", min_length=1, max_length=10)
-    user = discord.ui.TextInput(label="유저 ID", placeholder="대상 유저의 ID를 입력하세요", min_length=1, max_length=20)
-
-    def __init__(self, action: str):
-        super().__init__(title=f"돈 {action}")
-        self.action = action
-
-    async def on_submit(self, itx: discord.Interaction):
-        if not await check_owner_interaction(itx): return
-        try:
-            amount = int(self.amount.value)
-            user_id = int(self.user.value)
-            if amount <= 0:
-                return await itx.response.send_message(embed=err("오류", "금액은 1 이상이어야 합니다."), ephemeral=True)
-            
-            if self.action == "add":
-                eco_add(user_id, amount)
-                log_admin_action(itx.user.id, user_id, "MONEY_ADD", amount)
-                await itx.response.send_message(embed=ok("돈 추가 완료", f"<@{user_id}>에게 `{amount:,}원` 추가"), ephemeral=True)
-            elif self.action == "remove":
-                if eco_get(user_id) < amount:
-                    return await itx.response.send_message(embed=err("잔액 부족", f"대상 유저의 잔액이 부족합니다."), ephemeral=True)
-                eco_sub(user_id, amount)
-                log_admin_action(itx.user.id, user_id, "MONEY_REMOVE", amount)
-                await itx.response.send_message(embed=ok("돈 차감 완료", f"<@{user_id}>에게서 `{amount:,}원` 차감"), ephemeral=True)
-            elif self.action == "set":
-                eco_set(user_id, amount)
-                log_admin_action(itx.user.id, user_id, "MONEY_SET", amount)
-                await itx.response.send_message(embed=ok("돈 설정 완료", f"<@{user_id}>의 잔액을 `{amount:,}원`으로 설정"), ephemeral=True)
-        except ValueError:
-            await itx.response.send_message(embed=err("입력 오류", "유효한 숫자를 입력하세요."), ephemeral=True)
-        except Exception as e:
-            await itx.response.send_message(embed=err("오류", f"처리 중 오류 발생: {e}"), ephemeral=True)
-
-class AdminMoneyAllModal(discord.ui.Modal):
-    amount = discord.ui.TextInput(label="금액", placeholder="금액을 입력하세요", min_length=1, max_length=10)
-
-    def __init__(self, action: str):
-        super().__init__(title=f"전체 {'지급' if action == 'give' else '차감'}")
-        self.action = action
-
-    async def on_submit(self, itx: discord.Interaction):
-        if not await check_owner_interaction(itx): return
-        try:
-            amount = int(self.amount.value)
-            if amount <= 0:
-                return await itx.response.send_message(embed=err("오류", "금액은 1 이상이어야 합니다."), ephemeral=True)
-            
-            cur.execute("SELECT uid FROM economy")
-            uids = [r[0] for r in cur.fetchall()]
-            
-            if self.action == "give":
-                for uid in uids:
-                    eco_add(uid, amount)
-                log_admin_action(itx.user.id, 0, "MONEY_ALL_GIVE", amount)
-                await itx.response.send_message(embed=ok("전체 지급 완료", f"모든 유저에게 `{amount:,}원` 지급"), ephemeral=True)
-            else:
-                for uid in uids:
-                    eco_sub(uid, amount)
-                log_admin_action(itx.user.id, 0, "MONEY_ALL_TAKE", amount)
-                await itx.response.send_message(embed=ok("전체 차감 완료", f"모든 유저에게서 `{amount:,}원` 차감"), ephemeral=True)
-        except ValueError:
-            await itx.response.send_message(embed=err("입력 오류", "유효한 숫자를 입력하세요."), ephemeral=True)
-        except Exception as e:
-            await itx.response.send_message(embed=err("오류", f"처리 중 오류 발생: {e}"), ephemeral=True)
-
-class AdminStockManageView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=180)
-
-    @discord.ui.select(
-        placeholder="📈 주식 관리 작업을 선택하세요",
-        options=[
-            discord.SelectOption(label="주식 추가", value="add", emoji="🆕"),
-            discord.SelectOption(label="주식 삭제", value="remove", emoji="🗑️"),
-            discord.SelectOption(label="가격 설정", value="set", emoji="⚙️"),
-        ]
-    )
-    async def stock_action_select(self, itx: discord.Interaction, select: discord.ui.Select):
-        await itx.response.send_modal(AdminStockModal(select.values[0]))
-
-    @discord.ui.button(label="전체 폭등", emoji="🚀", style=discord.ButtonStyle.success)
-    async def all_rise_btn(self, itx: discord.Interaction, _: discord.ui.Button):
-        await itx.response.send_modal(AdminStockAllModal("rise"))
-
-    @discord.ui.button(label="전체 폭락", emoji="📉", style=discord.ButtonStyle.danger)
-    async def all_fall_btn(self, itx: discord.Interaction, _: discord.ui.Button):
-        await itx.response.send_modal(AdminStockAllModal("fall"))
-
-class AdminStockModal(discord.ui.Modal):
-    name = discord.ui.TextInput(label="종목명", placeholder="종목명을 입력하세요", min_length=1, max_length=50)
-    price = discord.ui.TextInput(label="가격", placeholder="가격을 입력하세요", min_length=1, max_length=10, required=False)
-
-    def __init__(self, action: str):
-        super().__init__(title=f"주식 {action}")
-        self.action = action
-        if action == "remove":
-            self.remove_item(self.price)
-
-    async def on_submit(self, itx: discord.Interaction):
-        if not await check_owner_interaction(itx): return
-        try:
-            name = self.name.value
-            if self.action == "add":
-                price = int(self.price.value)
-                if price <= 0: return await itx.response.send_message(embed=err("오류", "가격은 1 이상이어야 합니다."), ephemeral=True)
-                cur.execute("INSERT OR REPLACE INTO stocks VALUES (?,?)", (name, price))
-                conn.commit()
-                log_admin_action(itx.user.id, 0, f"STOCK_ADD {name}", price)
-                await itx.response.send_message(embed=ok("주식 추가 완료", f"**{name}** 종목 추가 (가격: `{price:,}원`)"), ephemeral=True)
-            elif self.action == "remove":
-                cur.execute("DELETE FROM stocks WHERE name=?", (name,))
-                cur.execute("DELETE FROM portfolio WHERE stock=?", (name,))
-                conn.commit()
-                log_admin_action(itx.user.id, 0, f"STOCK_REMOVE {name}")
-                await itx.response.send_message(embed=ok("주식 삭제 완료", f"**{name}** 종목 삭제"), ephemeral=True)
-            elif self.action == "set":
-                price = int(self.price.value)
-                if price <= 0: return await itx.response.send_message(embed=err("오류", "가격은 1 이상이어야 합니다."), ephemeral=True)
-                if not stock_price(name):
-                    return await itx.response.send_message(embed=err("종목 없음", f"'{name}' 종목이 존재하지 않습니다."), ephemeral=True)
-                stock_set_price(name, price)
-                log_admin_action(itx.user.id, 0, f"STOCK_SET_PRICE {name}", price)
-                await itx.response.send_message(embed=ok("가격 설정 완료", f"**{name}** 가격을 `{price:,}원`으로 설정"), ephemeral=True)
-        except ValueError:
-            await itx.response.send_message(embed=err("입력 오류", "유효한 숫자를 입력하세요."), ephemeral=True)
-        except Exception as e:
-            await itx.response.send_message(embed=err("오류", f"처리 중 오류 발생: {e}"), ephemeral=True)
-
-class AdminStockAllModal(discord.ui.Modal):
-    percent = discord.ui.TextInput(label="퍼센트", placeholder="예: 10 (10% 상승/하락)", min_length=1, max_length=5)
-
-    def __init__(self, action: str):
-        super().__init__(title=f"전체 {'폭등' if action == 'rise' else '폭락'}")
-        self.action = action
-
-    async def on_submit(self, itx: discord.Interaction):
-        if not await check_owner_interaction(itx): return
-        try:
-            pct = float(self.percent.value)
-            cur.execute("SELECT name, price FROM stocks")
-            for name, price in cur.fetchall():
-                new_price = max(1, int(price * (1 + pct/100))) if self.action == "rise" else max(1, int(price * (1 - pct/100)))
-                stock_set_price(name, new_price)
-            action_name = "폭등" if self.action == "rise" else "폭락"
-            log_admin_action(itx.user.id, 0, f"STOCK_ALL_{action_name.upper()}", int(pct))
-            await itx.response.send_message(embed=ok(f"전체 {action_name} 완료", f"모든 주식이 `{pct}%` {action_name}했습니다."), ephemeral=True)
-        except ValueError:
-            await itx.response.send_message(embed=err("입력 오류", "유효한 숫자를 입력하세요."), ephemeral=True)
-        except Exception as e:
-            await itx.response.send_message(embed=err("오류", f"처리 중 오류 발생: {e}"), ephemeral=True)
-
-class AdminUserInfoModal(discord.ui.Modal):
-    user_id = discord.ui.TextInput(label="유저 ID", placeholder="정보를 조회할 유저의 ID를 입력하세요", min_length=1, max_length=20)
-
-    async def on_submit(self, itx: discord.Interaction):
-        if not await check_owner_interaction(itx): return
-        try:
-            uid = int(self.user_id.value)
-            money = eco_get(uid)
-            last_daily_ts = eco_get_daily(uid)
-            last_daily_str = "기록 없음"
-            if last_daily_ts:
-                last_daily_str = f"<t:{last_daily_ts}:F>"
-
-            cur.execute("SELECT stock, amount FROM portfolio WHERE uid=?", (uid,))
-            portfolio = cur.fetchall()
-            total_stock_value = 0
-            stock_list = ""
-            if portfolio:
-                for stock, amount in portfolio:
-                    price = stock_price(stock) or 0
-                    val = price * amount
-                    total_stock_value += val
-                    stock_list += f"**{stock}**: `{amount}주` (평가액: `{val:,}원`)\n"
-            else:
-                stock_list = "보유 주식 없음"
-
-            e = discord.Embed(title="👤 유저 정보", color=C["purple"], timestamp=datetime.datetime.utcnow())
-            e.add_field(name="🆔 유저 ID", value=f"<@{uid}>", inline=False)
-            e.add_field(name="💰 현금", value=f"`{money:,}원`", inline=True)
-            e.add_field(name="📊 주식 자산", value=f"`{total_stock_value:,}원`", inline=True)
-            e.add_field(name="💎 총 자산", value=f"`{money + total_stock_value:,}원`", inline=True)
-            e.add_field(name="📅 마지막 출석", value=last_daily_str, inline=False)
-            e.add_field(name="📈 보유 종목", value=stock_list, inline=False)
-            e.set_footer(text="경제·주식 시스템")
-            await itx.response.send_message(embed=e, ephemeral=True)
-        except ValueError:
-            await itx.response.send_message(embed=err("오류", "유효한 유저 ID를 입력하세요."), ephemeral=True)
-        except Exception as e:
-            await itx.response.send_message(embed=err("오류", f"처리 중 오류 발생: {e}"), ephemeral=True)
-
-class AdminLogView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=180)
-
-    @discord.ui.button(label="최근 로그 보기", emoji="📋", style=discord.ButtonStyle.primary)
-    async def show_logs_btn(self, itx: discord.Interaction, _: discord.ui.Button):
-        if not await check_owner_interaction(itx): return
-        try:
-            cur.execute("SELECT admin_id, target_id, action, amount, created_at FROM admin_logs ORDER BY id DESC LIMIT 10")
-            rows = cur.fetchall()
-            if not rows:
-                return await itx.response.send_message(embed=_e("📋 경제 로그", "기록된 로그가 없습니다.", C["blue"]), ephemeral=True)
-            
-            log_text = ""
-            for admin_id, target_id, action, amount, ts in rows:
-                time_str = f"<t:{ts}:R>"
-                log_text += f"👤 <@{admin_id}> → "
-                if target_id != 0:
-                    log_text += f"<@{target_id}> "
-                log_text += f"**{action}**"
-                if amount:
-                    log_text += f" (`{amount:,}`)"
-                log_text += f" {time_str}\n"
-            
-            await itx.response.send_message(embed=_e("📋 최근 관리자 로그", log_text, C["purple"]), ephemeral=True)
-        except Exception as e:
-            await itx.response.send_message(embed=err("오류", f"로그 조회 중 오류 발생: {e}"), ephemeral=True)
-
-class AdminResetConfirmView(discord.ui.View):
-    def __init__(self, reset_type: str):
-        super().__init__(timeout=60)
-        self.reset_type = reset_type
-
-    @discord.ui.button(label="확인", emoji="✅", style=discord.ButtonStyle.danger)
-    async def confirm_btn(self, itx: discord.Interaction, _: discord.ui.Button):
-        if not await check_owner_interaction(itx): return
-        try:
-            if self.reset_type == "economy":
-                cur.execute("DELETE FROM economy")
-                conn.commit()
-                log_admin_action(itx.user.id, 0, "ECONOMY_RESET")
-                await itx.response.send_message(embed=ok("경제 초기화 완료", "모든 경제 데이터가 초기화되었습니다."), ephemeral=True)
-            elif self.reset_type == "portfolio":
-                cur.execute("DELETE FROM portfolio")
-                conn.commit()
-                log_admin_action(itx.user.id, 0, "PORTFOLIO_RESET")
-                await itx.response.send_message(embed=ok("포트폴리오 초기화 완료", "모든 포트폴리오 데이터가 초기화되었습니다."), ephemeral=True)
-            elif self.reset_type == "stock":
-                cur.execute("DELETE FROM stocks")
-                cur.execute("DELETE FROM portfolio")
-                cur.execute("DELETE FROM stock_history")
-                conn.commit()
-                log_admin_action(itx.user.id, 0, "STOCK_RESET")
-                await itx.response.send_message(embed=ok("주식 초기화 완료", "모든 주식 데이터가 초기화되었습니다."), ephemeral=True)
-        except Exception as e:
-            await itx.response.send_message(embed=err("오류", f"초기화 중 오류 발생: {e}"), ephemeral=True)
-
-    @discord.ui.button(label="취소", emoji="❌", style=discord.ButtonStyle.secondary)
-    async def cancel_btn(self, itx: discord.Interaction, _: discord.ui.Button):
-        await itx.response.send_message(embed=_e("ℹ️ 취소됨", "작업이 취소되었습니다.", C["blue"]), ephemeral=True)
-
-class AdminMainView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=300)
-
-    @discord.ui.button(label="💰 돈 관리", style=discord.ButtonStyle.primary, emoji="💰")
-    async def money_btn(self, itx: discord.Interaction, _: discord.ui.Button):
-        if not await check_owner_interaction(itx): return
-        await itx.response.send_message(embed=_e("💰 돈 관리", "원하는 작업을 선택하세요.", C["gold"]), view=AdminMoneyManageView(), ephemeral=True)
-
-    @discord.ui.button(label="📈 주식 관리", style=discord.ButtonStyle.success, emoji="📈")
-    async def stock_btn(self, itx: discord.Interaction, _: discord.ui.Button):
-        if not await check_owner_interaction(itx): return
-        await itx.response.send_message(embed=_e("📈 주식 관리", "원하는 작업을 선택하세요.", C["green"]), view=AdminStockManageView(), ephemeral=True)
-
-    @discord.ui.button(label="👤 유저 관리", style=discord.ButtonStyle.secondary, emoji="👤")
-    async def user_btn(self, itx: discord.Interaction, _: discord.ui.Button):
-        if not await check_owner_interaction(itx): return
-        await itx.response.send_modal(AdminUserInfoModal())
-
-    @discord.ui.button(label="📋 로그", style=discord.ButtonStyle.secondary, emoji="📋")
-    async def log_btn(self, itx: discord.Interaction, _: discord.ui.Button):
-        if not await check_owner_interaction(itx): return
-        await itx.response.send_message(embed=_e("📋 경제 로그", "로그를 조회하려면 버튼을 클릭하세요.", C["blue"]), view=AdminLogView(), ephemeral=True)
-
-    @discord.ui.button(label="🔥 초기화", style=discord.ButtonStyle.danger, emoji="🔥")
-    async def reset_btn(self, itx: discord.Interaction, _: discord.ui.Button):
-        if not await check_owner_interaction(itx): return
-        options = [
-            discord.SelectOption(label="경제 초기화", value="economy", emoji="💸"),
-            discord.SelectOption(label="포트폴리오 초기화", value="portfolio", emoji="📊"),
-            discord.SelectOption(label="주식 초기화", value="stock", emoji="📈"),
-        ]
-        class ResetSelect(discord.ui.Select):
-            def __init__(self):
-                super().__init__(placeholder="초기화할 항목을 선택하세요", options=options, min_values=1, max_values=1)
-            async def callback(self, sel_itx: discord.Interaction):
-                await sel_itx.response.send_message(
-                    embed=_e("⚠️ 초기화 확인", "정말로 초기화하시겠습니까? 이 작업은 되돌릴 수 없습니다.", C["red"]),
-                    view=AdminResetConfirmView(self.values[0]), ephemeral=True
-                )
-        view = discord.ui.View(timeout=60)
-        view.add_item(ResetSelect())
-        await itx.response.send_message(
-            embed=_e("🔥 초기화", "초기화할 항목을 선택하세요.", C["red"]),
-            view=view, ephemeral=True
+    rows = cur.fetchall()
+    if not rows:
+        return await ctx.send(embed=_e("📭  보유 주식 없음", "보유 중인 주식이 없습니다.", C["blue"]))
+    desc        = ""
+    total_asset = 0
+    for stock, amount, avg in rows:
+        current = stock_price(stock) or 0
+        asset   = current * amount
+        profit  = ((current - avg) / avg * 100) if avg else 0
+        total_asset += asset
+        emoji = "📈" if profit >= 0 else "📉"
+        desc += (
+            f"{emoji} **{stock}**\n"
+            f"> 보유: `{amount}주` | 평균가: `{avg:,}원` | 현재가: `{current:,}원`\n"
+            f"> 수익률: `{profit:+.2f}%` | 평가액: `{asset:,}원`\n\n"
         )
+    e = _e(f"💼  {ctx.author.display_name}의 주식", desc, C["gold"])
+    e.set_thumbnail(url=ctx.author.display_avatar.url)
+    e.set_footer(text=f"총 주식 자산: {total_asset:,}원")
+    await ctx.send(embed=e)
 
-    @discord.ui.button(label="❌ 닫기", style=discord.ButtonStyle.danger, emoji="❌")
-    async def close_btn(self, itx: discord.Interaction, _: discord.ui.Button):
-        await itx.response.edit_message(embed=_e("관리자 패널 종료", "패널이 종료되었습니다.", C["blue"]), view=None)
-
-@bot.tree.command(name="관리자패널", description="관리자 전용 패널을 엽니다.")
-async def cmd_admin_panel(itx: discord.Interaction):
-    if not await check_owner_interaction(itx): return
-    e = discord.Embed(title="🛡️ 관리자 패널", description="원하는 관리 작업을 선택하세요.", color=C["purple"], timestamp=datetime.datetime.utcnow())
-    e.set_footer(text="경제·주식 관리자 시스템")
-    await itx.response.send_message(embed=e, view=AdminMainView(), ephemeral=True)
-
-# ================== 관리자 개별 명령어 (슬래시) ==================
-
-@bot.tree.command(name="관리자돈추가", description="특정 유저에게 돈을 추가합니다. (관리자 전용)")
-async def cmd_admin_money_add(itx: discord.Interaction, 유저: discord.Member, 금액: int):
-    if not await check_owner_interaction(itx): return
-    if 금액 <= 0: return await itx.response.send_message(embed=err("오류", "금액은 1 이상이어야 합니다."), ephemeral=True)
-    eco_add(유저.id, 금액)
-    log_admin_action(itx.user.id, 유저.id, "MONEY_ADD", 금액)
-    await itx.response.send_message(embed=ok("돈 추가 완료", f"{유저.mention}에게 `{금액:,}원` 추가"), ephemeral=True)
-
-@bot.tree.command(name="관리자돈차감", description="특정 유저의 돈을 차감합니다. (관리자 전용)")
-async def cmd_admin_money_remove(itx: discord.Interaction, 유저: discord.Member, 금액: int):
-    if not await check_owner_interaction(itx): return
-    if 금액 <= 0: return await itx.response.send_message(embed=err("오류", "금액은 1 이상이어야 합니다."), ephemeral=True)
-    if eco_get(유저.id) < 금액: return await itx.response.send_message(embed=err("잔액 부족", "대상 유저의 잔액이 부족합니다."), ephemeral=True)
-    eco_sub(유저.id, 금액)
-    log_admin_action(itx.user.id, 유저.id, "MONEY_REMOVE", 금액)
-    await itx.response.send_message(embed=ok("돈 차감 완료", f"{유저.mention}에게서 `{금액:,}원` 차감"), ephemeral=True)
-
-@bot.tree.command(name="관리자돈설정", description="특정 유저의 돈을 설정합니다. (관리자 전용)")
-async def cmd_admin_money_set(itx: discord.Interaction, 유저: discord.Member, 금액: int):
-    if not await check_owner_interaction(itx): return
-    if 금액 < 0: return await itx.response.send_message(embed=err("오류", "금액은 0 이상이어야 합니다."), ephemeral=True)
-    eco_set(유저.id, 금액)
-    log_admin_action(itx.user.id, 유저.id, "MONEY_SET", 금액)
-    await itx.response.send_message(embed=ok("돈 설정 완료", f"{유저.mention}의 잔액을 `{금액:,}원`으로 설정"), ephemeral=True)
-
-@bot.tree.command(name="전체지급", description="모든 유저에게 돈을 지급합니다. (관리자 전용)")
-async def cmd_money_all_give(itx: discord.Interaction, 금액: int):
-    if not await check_owner_interaction(itx): return
-    if 금액 <= 0: return await itx.response.send_message(embed=err("오류", "금액은 1 이상이어야 합니다."), ephemeral=True)
-    cur.execute("SELECT uid FROM economy")
-    for (uid,) in cur.fetchall():
-        eco_add(uid, 금액)
-    log_admin_action(itx.user.id, 0, "MONEY_ALL_GIVE", 금액)
-    await itx.response.send_message(embed=ok("전체 지급 완료", f"모든 유저에게 `{금액:,}원` 지급"), ephemeral=True)
-
-@bot.tree.command(name="전체차감", description="모든 유저의 돈을 차감합니다. (관리자 전용)")
-async def cmd_money_all_take(itx: discord.Interaction, 금액: int):
-    if not await check_owner_interaction(itx): return
-    if 금액 <= 0: return await itx.response.send_message(embed=err("오류", "금액은 1 이상이어야 합니다."), ephemeral=True)
+@bot.command(name="주식랭킹", aliases=["stockrank"])
+async def pfx_stock_rank(ctx: commands.Context):
     cur.execute("SELECT uid, money FROM economy")
-    for uid, money in cur.fetchall():
-        eco_set(uid, max(0, money - 금액))
-    log_admin_action(itx.user.id, 0, "MONEY_ALL_TAKE", 금액)
-    await itx.response.send_message(embed=ok("전체 차감 완료", f"모든 유저에게서 `{금액:,}원` 차감"), ephemeral=True)
-
-@bot.tree.command(name="경제초기화", description="모든 경제 데이터를 초기화합니다. (관리자 전용)")
-async def cmd_economy_reset(itx: discord.Interaction):
-    if not await check_owner_interaction(itx): return
-    await itx.response.send_message(
-        embed=_e("⚠️ 경제 초기화 확인", "정말로 모든 경제 데이터를 초기화하시겠습니까?", C["red"]),
-        view=AdminResetConfirmView("economy"), ephemeral=True
-    )
-
-@bot.tree.command(name="포트폴리오초기화", description="모든 포트폴리오 데이터를 초기화합니다. (관리자 전용)")
-async def cmd_portfolio_reset(itx: discord.Interaction):
-    if not await check_owner_interaction(itx): return
-    await itx.response.send_message(
-        embed=_e("⚠️ 포트폴리오 초기화 확인", "정말로 모든 포트폴리오 데이터를 초기화하시겠습니까?", C["red"]),
-        view=AdminResetConfirmView("portfolio"), ephemeral=True
-    )
-
-@bot.tree.command(name="주식추가", description="새로운 주식 종목을 추가합니다. (관리자 전용)")
-async def cmd_stock_add(itx: discord.Interaction, 종목명: str, 가격: int):
-    if not await check_owner_interaction(itx): return
-    if 가격 <= 0: return await itx.response.send_message(embed=err("오류", "가격은 1 이상이어야 합니다."), ephemeral=True)
-    cur.execute("INSERT OR REPLACE INTO stocks VALUES (?,?)", (종목명, 가격))
-    conn.commit()
-    log_admin_action(itx.user.id, 0, f"STOCK_ADD {종목명}", 가격)
-    await itx.response.send_message(embed=ok("주식 추가 완료", f"**{종목명}** 종목 추가 (가격: `{가격:,}원`)"), ephemeral=True)
-
-@bot.tree.command(name="주식삭제", description="주식 종목을 삭제합니다. (관리자 전용)")
-async def cmd_stock_remove(itx: discord.Interaction, 종목명: str):
-    if not await check_owner_interaction(itx): return
-    if not stock_price(종목명): return await itx.response.send_message(embed=err("종목 없음", f"'{종목명}' 종목이 존재하지 않습니다."), ephemeral=True)
-    cur.execute("DELETE FROM stocks WHERE name=?", (종목명,))
-    cur.execute("DELETE FROM portfolio WHERE stock=?", (종목명,))
-    conn.commit()
-    log_admin_action(itx.user.id, 0, f"STOCK_REMOVE {종목명}")
-    await itx.response.send_message(embed=ok("주식 삭제 완료", f"**{종목명}** 종목 삭제"), ephemeral=True)
-
-@bot.tree.command(name="주식가격설정", description="특정 주식의 가격을 설정합니다. (관리자 전용)")
-async def cmd_stock_set_price(itx: discord.Interaction, 종목: str, 가격: int):
-    if not await check_owner_interaction(itx): return
-    if 가격 <= 0: return await itx.response.send_message(embed=err("오류", "가격은 1 이상이어야 합니다."), ephemeral=True)
-    if not stock_price(종목): return await itx.response.send_message(embed=err("종목 없음", f"'{종목}' 종목이 존재하지 않습니다."), ephemeral=True)
-    stock_set_price(종목, 가격)
-    log_admin_action(itx.user.id, 0, f"STOCK_SET_PRICE {종목}", 가격)
-    await itx.response.send_message(embed=ok("가격 설정 완료", f"**{종목}** 가격을 `{가격:,}원`으로 설정"), ephemeral=True)
-
-@bot.tree.command(name="주식전체폭등", description="모든 주식 가격을 일정 비율로 폭등시킵니다. (관리자 전용)")
-async def cmd_stock_all_rise(itx: discord.Interaction, 퍼센트: float):
-    if not await check_owner_interaction(itx): return
-    cur.execute("SELECT name, price FROM stocks")
-    for name, price in cur.fetchall():
-        new_price = max(1, int(price * (1 + 퍼센트/100)))
-        stock_set_price(name, new_price)
-    log_admin_action(itx.user.id, 0, "STOCK_ALL_RISE", int(퍼센트))
-    await itx.response.send_message(embed=ok("전체 폭등 완료", f"모든 주식이 `{퍼센트}%` 상승했습니다."), ephemeral=True)
-
-@bot.tree.command(name="주식전체폭락", description="모든 주식 가격을 일정 비율로 폭락시킵니다. (관리자 전용)")
-async def cmd_stock_all_fall(itx: discord.Interaction, 퍼센트: float):
-    if not await check_owner_interaction(itx): return
-    cur.execute("SELECT name, price FROM stocks")
-    for name, price in cur.fetchall():
-        new_price = max(1, int(price * (1 - 퍼센트/100)))
-        stock_set_price(name, new_price)
-    log_admin_action(itx.user.id, 0, "STOCK_ALL_FALL", int(퍼센트))
-    await itx.response.send_message(embed=ok("전체 폭락 완료", f"모든 주식이 `{퍼센트}%` 하락했습니다."), ephemeral=True)
-
-@bot.tree.command(name="주식초기화", description="모든 주식 데이터를 초기화합니다. (관리자 전용)")
-async def cmd_stock_reset(itx: discord.Interaction):
-    if not await check_owner_interaction(itx): return
-    await itx.response.send_message(
-        embed=_e("⚠️ 주식 초기화 확인", "정말로 모든 주식 데이터를 초기화하시겠습니까?", C["red"]),
-        view=AdminResetConfirmView("stock"), ephemeral=True
-    )
-
-@bot.tree.command(name="유저정보", description="특정 유저의 경제 정보를 조회합니다. (관리자 전용)")
-async def cmd_user_info(itx: discord.Interaction, 유저: discord.Member):
-    if not await check_owner_interaction(itx): return
-    try:
-        uid = 유저.id
-        money = eco_get(uid)
-        last_daily_ts = eco_get_daily(uid)
-        last_daily_str = "기록 없음"
-        if last_daily_ts:
-            last_daily_str = f"<t:{last_daily_ts}:F>"
-
+    ranking = []
+    for uid, cash in cur.fetchall():
+        total = cash
         cur.execute("SELECT stock, amount FROM portfolio WHERE uid=?", (uid,))
-        portfolio = cur.fetchall()
-        total_stock_value = 0
-        stock_list = ""
-        if portfolio:
-            for stock, amount in portfolio:
-                price = stock_price(stock) or 0
-                val = price * amount
-                total_stock_value += val
-                stock_list += f"**{stock}**: `{amount}주` (평가액: `{val:,}원`)\n"
-        else:
-            stock_list = "보유 주식 없음"
-
-        e = discord.Embed(title="👤 유저 정보", color=C["purple"], timestamp=datetime.datetime.utcnow())
-        e.set_thumbnail(url=유저.display_avatar.url)
-        e.add_field(name="🆔 유저", value=유저.mention, inline=False)
-        e.add_field(name="💰 현금", value=f"`{money:,}원`", inline=True)
-        e.add_field(name="📊 주식 자산", value=f"`{total_stock_value:,}원`", inline=True)
-        e.add_field(name="💎 총 자산", value=f"`{money + total_stock_value:,}원`", inline=True)
-        e.add_field(name="📅 마지막 출석", value=last_daily_str, inline=False)
-        e.add_field(name="📈 보유 종목", value=stock_list, inline=False)
-        e.set_footer(text="경제·주식 시스템")
-        await itx.response.send_message(embed=e, ephemeral=True)
-    except Exception as e:
-        await itx.response.send_message(embed=err("오류", f"처리 중 오류 발생: {e}"), ephemeral=True)
-
-@bot.tree.command(name="경제로그", description="최근 관리자 경제 로그를 확인합니다. (관리자 전용)")
-async def cmd_economy_log(itx: discord.Interaction):
-    if not await check_owner_interaction(itx): return
-    try:
-        cur.execute("SELECT admin_id, target_id, action, amount, created_at FROM admin_logs ORDER BY id DESC LIMIT 15")
-        rows = cur.fetchall()
-        if not rows:
-            return await itx.response.send_message(embed=_e("📋 경제 로그", "기록된 로그가 없습니다.", C["blue"]), ephemeral=True)
-        
-        log_text = ""
-        for admin_id, target_id, action, amount, ts in rows:
-            time_str = f"<t:{ts}:R>"
-            log_text += f"👤 <@{admin_id}> → "
-            if target_id != 0:
-                log_text += f"<@{target_id}> "
-            log_text += f"**{action}**"
-            if amount:
-                log_text += f" (`{amount:,}`)"
-            log_text += f" {time_str}\n"
-        
-        await itx.response.send_message(embed=_e("📋 최근 관리자 로그", log_text, C["purple"]), ephemeral=True)
-    except Exception as e:
-        await itx.response.send_message(embed=err("오류", f"로그 조회 중 오류 발생: {e}"), ephemeral=True)
-
-# ================== 그래프 생성 함수 ==================
-async def generate_stock_graph(stock_name: str, period: str):
-    """
-    주식 그래프를 생성합니다.
-    period: '1h', '6h', '24h'
-    """
-    try:
-        now = int(time.time())
-        if period == "1h":
-            start_time = now - 3600
-        elif period == "6h":
-            start_time = now - 21600
-        else:  # 24h
-            start_time = now - 86400
-
-        cur.execute(
-            "SELECT price, created_at FROM stock_history WHERE stock=? AND created_at >= ? ORDER BY created_at ASC",
-            (stock_name, start_time)
-        )
-        rows = cur.fetchall()
-        
-        if len(rows) < 2:
-            return None, err("데이터 부족", f"'{stock_name}'의 {period} 기간 데이터가 부족합니다.")
-
-        prices = [r[0] for r in rows]
-        times = [datetime.datetime.fromtimestamp(r[1]) for r in rows]
-
-        # 한글 폰트 설정
-        font_path = None
-        try:
-            # Render 환경에서 나눔고딕 또는 맑은 고딕 폰트를 찾습니다.
-            for f in fm.findSystemFonts():
-                if 'nanum' in f.lower() or 'malgun' in f.lower():
-                    font_path = f
-                    break
-            if font_path:
-                font_prop = fm.FontProperties(fname=font_path)
-                plt.rcParams['font.family'] = font_prop.get_name()
-        except Exception:
-            pass
-        
-        plt.rcParams['axes.unicode_minus'] = False  # 마이너스 부호 깨짐 방지
-
-        # 그래프 스타일 설정
-        plt.style.use('dark_background')
-        fig, ax = plt.subplots(figsize=(10, 5))
-        
-        # 그라데이션 효과를 위한 배경색 설정
-        fig.patch.set_facecolor('#1e1e1e')
-        ax.set_facecolor('#2d2d2d')
-        
-        # 라인 그래프 (glow 효과)
-        ax.plot(times, prices, color='#00ffcc', linewidth=2.5, alpha=0.9)
-        ax.fill_between(times, prices, min(prices), color='#00ffcc', alpha=0.1)
-
-        # 현재가, 변동률 계산
-        current_price = prices[-1]
-        first_price = prices[0]
-        change_pct = ((current_price - first_price) / first_price) * 100
-        
-        # 최고가, 최저가
-        max_price = max(prices)
-        min_price = min(prices)
-        max_time = times[prices.index(max_price)]
-        min_time = times[prices.index(min_price)]
-
-        # 포맷터 설정
-        if period == "1h":
-            date_fmt = mdates.DateFormatter('%H:%M')
-        elif period == "6h":
-            date_fmt = mdates.DateFormatter('%H:%M')
-        else:
-            date_fmt = mdates.DateFormatter('%m/%d %H:00')
-        
-        ax.xaxis.set_major_formatter(date_fmt)
-        plt.xticks(rotation=45)
-        
-        # 그리드
-        ax.grid(True, linestyle='--', alpha=0.3, color='white')
-        
-        # 레이블 및 제목
-        ax.set_ylabel('가격 (원)', fontsize=12, color='white')
-        ax.set_xlabel('시간', fontsize=12, color='white')
-        
-        title = f"{stock_name} 주가 그래프"
-        ax.set_title(title, fontsize=16, color='white', pad=20)
-        
-        # 정보 박스 (우측 상단)
-        info_text = f"현재가: {current_price:,}원\n변동률: {change_pct:+.2f}%\n최고가: {max_price:,}원\n최저가: {min_price:,}원"
-        props = dict(boxstyle='round', facecolor='#2d2d2d', alpha=0.8, edgecolor='#00ffcc')
-        ax.text(0.98, 0.97, info_text, transform=ax.transAxes, fontsize=10,
-                verticalalignment='top', horizontalalignment='right', bbox=props, color='white')
-        
-        # 최고가/최저가 포인트 표시
-        ax.scatter(max_time, max_price, color='red', s=50, zorder=5, label=f'최고가 ({max_price:,}원)')
-        ax.scatter(min_time, min_price, color='blue', s=50, zorder=5, label=f'최저가 ({min_price:,}원)')
-        ax.legend(loc='upper left', fontsize=10)
-
-        plt.tight_layout()
-        
-        # BytesIO로 저장
-        buf = io.BytesIO()
-        plt.savefig(buf, format='png', dpi=100, bbox_inches='tight')
-        buf.seek(0)
-        plt.close(fig)  # 메모리 누수 방지
-
-        file = discord.File(buf, filename=f"{stock_name}_graph.png")
-        embed = _e(f"📊 {stock_name} 그래프 ({period})", f"현재가: **{current_price:,}원** | 변동률: **{change_pct:+.2f}%**", C["blue"])
-        embed.set_image(url=f"attachment://{stock_name}_graph.png")
-        embed.set_footer(text=f"최고가: {max_price:,}원 | 최저가: {min_price:,}원")
-        
-        return file, embed
-    except Exception as e:
-        print(f"[ERROR] 그래프 생성 실패: {e}")
-        return None, err("그래프 생성 오류", f"그래프를 생성하는 중 오류가 발생했습니다.")
+        for stock, amount in cur.fetchall():
+            p = stock_price(stock) or 0
+            total += p * amount
+        ranking.append((uid, total))
+    ranking.sort(key=lambda x: x[1], reverse=True)
+    if not ranking:
+        return await ctx.send(embed=_e("ℹ️  데이터 없음", "아직 자산 기록이 없습니다.", C["blue"]))
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    desc = "\n".join(
+        f"{medals.get(i, f'`{i:2d}.`')} <@{uid}> ─ **`{total:,}원`**"
+        for i, (uid, total) in enumerate(ranking[:10], 1)
+    )
+    await ctx.send(embed=_e("🏆  주식 자산 랭킹 TOP 10", desc, C["orange"]))
 
 # ============================================================
-# =====================  PREFIX COMMANDS  =====================
+# ====================  PREFIX COMMANDS  =====================
 # ============================================================
 
 @bot.command(name="출석", aliases=["daily"])
@@ -1400,264 +853,832 @@ async def pfx_money_rank(ctx: commands.Context):
     )
     await ctx.send(embed=_e("🏆  재산 순위 TOP 10", desc, C["gold"]))
 
-# prefix — 주식목록은 텍스트로도 볼 수 있게 유지, 구매/판매는 패널 안내
-@bot.command(name="주식", aliases=["stocks", "주식목록"])
-async def pfx_stock(ctx: commands.Context):
-    view = StockPanelView()
-    await ctx.send(embed=view._market_embed(), view=view)
+# ============================================================
+# ===================  ADMIN SYSTEM  =========================
+# ============================================================
 
-@bot.command(name="주식구매", aliases=["buy"])
-async def pfx_stock_buy(ctx: commands.Context):
-    await ctx.send(embed=_e("📈  주식 구매", "`/주식` 또는 `!주식` 명령어로 패널을 열고 **구매** 버튼을 눌러주세요!", C["blue"]))
+# ── 확인 버튼 (초기화용) ──
+class ConfirmView(discord.ui.View):
+    def __init__(self, action_fn, label: str = "초기화"):
+        super().__init__(timeout=30)
+        self.action_fn = action_fn
+        self.confirmed = False
 
-@bot.command(name="주식판매", aliases=["sell"])
-async def pfx_stock_sell(ctx: commands.Context):
-    await ctx.send(embed=_e("💸  주식 판매", "`/주식` 또는 `!주식` 명령어로 패널을 열고 **판매** 버튼을 눌러주세요!", C["blue"]))
+    @discord.ui.button(label="✅ 확인", style=discord.ButtonStyle.danger)
+    async def confirm(self, itx: discord.Interaction, _: discord.ui.Button):
+        self.confirmed = True
+        for child in self.children: child.disabled = True
+        await itx.response.edit_message(view=self)
+        await self.action_fn(itx)
 
-@bot.command(name="내주식", aliases=["portfolio"])
-async def pfx_my_stock(ctx: commands.Context):
-    cur.execute(
-        "SELECT stock, amount, buy_price FROM portfolio WHERE uid=? ORDER BY stock",
-        (ctx.author.id,)
-    )
-    rows = cur.fetchall()
-    if not rows:
-        return await ctx.send(embed=_e("📭  보유 주식 없음", "보유 중인 주식이 없습니다.", C["blue"]))
-    desc        = ""
-    total_asset = 0
-    for stock, amount, avg in rows:
-        current = stock_price(stock) or 0
-        asset   = current * amount
-        profit  = ((current - avg) / avg * 100) if avg else 0
-        total_asset += asset
-        emoji = "📈" if profit >= 0 else "📉"
-        desc += (
-            f"{emoji} **{stock}**\n"
-            f"> 보유: `{amount}주` | 평균가: `{avg:,}원` | 현재가: `{current:,}원`\n"
-            f"> 수익률: `{profit:+.2f}%` | 평가액: `{asset:,}원`\n\n"
+    @discord.ui.button(label="❌ 취소", style=discord.ButtonStyle.secondary)
+    async def cancel(self, itx: discord.Interaction, _: discord.ui.Button):
+        for child in self.children: child.disabled = True
+        await itx.response.edit_message(
+            embed=_e("취소됨", "작업이 취소되었습니다.", C["blue"]), view=self
         )
-    e = _e(f"💼  {ctx.author.display_name}의 주식", desc, C["gold"])
-    e.set_thumbnail(url=ctx.author.display_avatar.url)
-    e.set_footer(text=f"총 주식 자산: {total_asset:,}원")
-    await ctx.send(embed=e)
 
-@bot.command(name="주식랭킹", aliases=["stockrank"])
-async def pfx_stock_rank(ctx: commands.Context):
-    cur.execute("SELECT uid, money FROM economy")
-    ranking = []
-    for uid, cash in cur.fetchall():
-        total = cash
-        cur.execute("SELECT stock, amount FROM portfolio WHERE uid=?", (uid,))
-        for stock, amount in cur.fetchall():
-            p = stock_price(stock) or 0
-            total += p * amount
-        ranking.append((uid, total))
-    ranking.sort(key=lambda x: x[1], reverse=True)
-    if not ranking:
-        return await ctx.send(embed=_e("ℹ️  데이터 없음", "아직 자산 기록이 없습니다.", C["blue"]))
-    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
-    desc = "\n".join(
-        f"{medals.get(i, f'`{i:2d}.`')} <@{uid}> ─ **`{total:,}원`**"
-        for i, (uid, total) in enumerate(ranking[:10], 1)
-    )
-    await ctx.send(embed=_e("🏆  주식 자산 랭킹 TOP 10", desc, C["orange"]))
+# ── 관리자 돈 모달 ──
+class AdminMoneyModal(discord.ui.Modal):
+    금액 = discord.ui.TextInput(label="금액 입력", placeholder="예: 1000000", max_length=12)
 
-@bot.command(name="주식그래프", aliases=["stockgraph", "그래프"])
-async def pfx_stock_graph(ctx: commands.Context, 종목: str):
-    try:
-        if not stock_price(종목):
-            return await ctx.send(embed=err("종목 오류", f"'{종목}' 종목을 찾을 수 없습니다."))
-        await ctx.send(
-            embed=_e("📊  기간 선택", f"**{종목}**의 그래프를 조회할 기간을 선택하세요.", C["blue"]),
-            view=GraphPeriodView(종목)
+    def __init__(self, mode: str, uid: int, uname: str):
+        super().__init__(title=f"💰 돈 {'추가' if mode=='add' else '차감' if mode=='sub' else '설정'} — {uname}")
+        self.mode = mode
+        self.uid  = uid
+        self.uname = uname
+
+    async def on_submit(self, itx: discord.Interaction):
+        try:
+            amount = int(self.금액.value)
+            if amount < 0: raise ValueError
+            if amount > MAX_AMOUNT: raise OverflowError
+        except OverflowError:
+            return await itx.response.send_message(
+                embed=err("금액 초과", f"최대 `{MAX_AMOUNT:,}원` 까지 입력 가능합니다."), ephemeral=True
+            )
+        except ValueError:
+            return await itx.response.send_message(
+                embed=err("입력 오류", "0 이상의 정수를 입력하세요."), ephemeral=True
+            )
+
+        before = eco_get(self.uid)
+        if self.mode == "add":
+            eco_add(self.uid, amount); action = "돈추가"
+        elif self.mode == "sub":
+            eco_sub(self.uid, amount); action = "돈차감"
+        else:
+            eco_set(self.uid, amount); action = "돈설정"
+        after = eco_get(self.uid)
+
+        write_log(itx.user.id, self.uid, action, amount)
+        e = _e(f"💰  {action} 완료",
+               f"**대상:** <@{self.uid}>\n"
+               f"**이전:** `{before:,}원` → **이후:** `{after:,}원`\n"
+               f"**변경:** `{amount:,}원`", C["purple"], "관리자 시스템")
+        await itx.response.send_message(embed=e, ephemeral=True)
+
+# ── 관리자 주식 가격 모달 ──
+class AdminStockPriceModal(discord.ui.Modal):
+    가격 = discord.ui.TextInput(label="새 가격 (원)", placeholder="예: 50000", max_length=12)
+
+    def __init__(self, stock_name: str):
+        super().__init__(title=f"📈 주식 가격 설정 — {stock_name}")
+        self.stock_name = stock_name
+
+    async def on_submit(self, itx: discord.Interaction):
+        try:
+            price = int(self.가격.value)
+            if price < 1: raise ValueError
+            if price > MAX_AMOUNT: raise OverflowError
+        except OverflowError:
+            return await itx.response.send_message(
+                embed=err("금액 초과", f"최대 `{MAX_AMOUNT:,}원` 까지 입력 가능합니다."), ephemeral=True
+            )
+        except ValueError:
+            return await itx.response.send_message(
+                embed=err("입력 오류", "1 이상의 정수를 입력하세요."), ephemeral=True
+            )
+        old = stock_price(self.stock_name)
+        stock_set_price(self.stock_name, price)
+        write_log(itx.user.id, None, f"주식가격설정:{self.stock_name}", price)
+        await itx.response.send_message(
+            embed=_e("📈  주식 가격 설정 완료",
+                     f"**종목:** {self.stock_name}\n"
+                     f"**이전:** `{old:,}원` → **이후:** `{price:,}원`", C["orange"], "관리자 시스템"),
+            ephemeral=True
         )
-    except Exception as e:
-        await ctx.send(embed=err("오류", f"그래프 조회 중 오류가 발생했습니다: {e}"))
 
-@bot.command(name="관리자패널", aliases=["admin", "관리자"])
-async def pfx_admin_panel(ctx: commands.Context):
-    if not await check_owner_context(ctx): return
-    e = discord.Embed(title="🛡️ 관리자 패널", description="원하는 관리 작업을 선택하세요.", color=C["purple"], timestamp=datetime.datetime.utcnow())
-    e.set_footer(text="경제·주식 관리자 시스템")
-    await ctx.send(embed=e, view=AdminMainView())
+# ── 관리자 주식 추가 모달 ──
+class AdminAddStockModal(discord.ui.Modal):
+    종목명 = discord.ui.TextInput(label="종목명", placeholder="예: 퀘이사테크", max_length=20)
+    초기가격 = discord.ui.TextInput(label="초기 가격 (원)", placeholder="예: 10000", max_length=12)
 
-@bot.command(name="관리자돈추가", aliases=["admoney"])
-async def pfx_admin_money_add(ctx: commands.Context, 유저: discord.Member, 금액: int):
-    if not await check_owner_context(ctx): return
-    if 금액 <= 0: return await ctx.send(embed=err("오류", "금액은 1 이상이어야 합니다."))
-    eco_add(유저.id, 금액)
-    log_admin_action(ctx.author.id, 유저.id, "MONEY_ADD", 금액)
-    await ctx.send(embed=ok("돈 추가 완료", f"{유저.mention}에게 `{금액:,}원` 추가"))
+    def __init__(self):
+        super().__init__(title="📈 새 주식 종목 추가")
 
-@bot.command(name="관리자돈차감", aliases=["rmmoney"])
-async def pfx_admin_money_remove(ctx: commands.Context, 유저: discord.Member, 금액: int):
-    if not await check_owner_context(ctx): return
-    if 금액 <= 0: return await ctx.send(embed=err("오류", "금액은 1 이상이어야 합니다."))
-    if eco_get(유저.id) < 금액: return await ctx.send(embed=err("잔액 부족", "대상 유저의 잔액이 부족합니다."))
-    eco_sub(유저.id, 금액)
-    log_admin_action(ctx.author.id, 유저.id, "MONEY_REMOVE", 금액)
-    await ctx.send(embed=ok("돈 차감 완료", f"{유저.mention}에게서 `{금액:,}원` 차감"))
+    async def on_submit(self, itx: discord.Interaction):
+        name = self.종목명.value.strip()
+        try:
+            price = int(self.초기가격.value)
+            if price < 1: raise ValueError
+            if price > MAX_AMOUNT: raise OverflowError
+        except OverflowError:
+            return await itx.response.send_message(
+                embed=err("금액 초과", f"최대 `{MAX_AMOUNT:,}원` 까지 입력 가능합니다."), ephemeral=True
+            )
+        except ValueError:
+            return await itx.response.send_message(
+                embed=err("입력 오류", "1 이상의 정수를 입력하세요."), ephemeral=True
+            )
+        if stock_price(name) is not None:
+            return await itx.response.send_message(
+                embed=err("종목 중복", f"**{name}** 은 이미 존재하는 종목입니다."), ephemeral=True
+            )
+        cur.execute("INSERT INTO stocks VALUES (?,?)", (name, price))
+        cur.execute("INSERT INTO stock_history (name, price, recorded_at) VALUES (?,?,?)",
+                    (name, price, int(time.time())))
+        conn.commit()
+        write_log(itx.user.id, None, f"주식추가:{name}", price)
+        await itx.response.send_message(
+            embed=_e("📈  주식 추가 완료",
+                     f"**종목:** {name}\n**초기가:** `{price:,}원`", C["green"], "관리자 시스템"),
+            ephemeral=True
+        )
 
-@bot.command(name="관리자돈설정", aliases=["setmoney"])
-async def pfx_admin_money_set(ctx: commands.Context, 유저: discord.Member, 금액: int):
-    if not await check_owner_context(ctx): return
-    if 금액 < 0: return await ctx.send(embed=err("오류", "금액은 0 이상이어야 합니다."))
-    eco_set(유저.id, 금액)
-    log_admin_action(ctx.author.id, 유저.id, "MONEY_SET", 금액)
-    await ctx.send(embed=ok("돈 설정 완료", f"{유저.mention}의 잔액을 `{금액:,}원`으로 설정"))
+# ── 관리자 돈 관리 서브패널 드롭다운 (유저 선택) ──
+class AdminMoneyUserSelect(discord.ui.UserSelect):
+    def __init__(self, mode: str):
+        self.mode = mode
+        label = {"add": "💰 돈 추가할 유저 선택", "sub": "💸 돈 차감할 유저 선택", "set": "🔧 돈 설정할 유저 선택"}
+        super().__init__(placeholder=label.get(mode, "유저 선택"), min_values=1, max_values=1)
 
-@bot.command(name="전체지급", aliases=["giveall"])
-async def pfx_money_all_give(ctx: commands.Context, 금액: int):
-    if not await check_owner_context(ctx): return
-    if 금액 <= 0: return await ctx.send(embed=err("오류", "금액은 1 이상이어야 합니다."))
-    cur.execute("SELECT uid FROM economy")
-    for (uid,) in cur.fetchall():
-        eco_add(uid, 금액)
-    log_admin_action(ctx.author.id, 0, "MONEY_ALL_GIVE", 금액)
-    await ctx.send(embed=ok("전체 지급 완료", f"모든 유저에게 `{금액:,}원` 지급"))
+    async def callback(self, itx: discord.Interaction):
+        user = self.values[0]
+        await itx.response.send_modal(AdminMoneyModal(self.mode, user.id, str(user)))
 
-@bot.command(name="전체차감", aliases=["takeall"])
-async def pfx_money_all_take(ctx: commands.Context, 금액: int):
-    if not await check_owner_context(ctx): return
-    if 금액 <= 0: return await ctx.send(embed=err("오류", "금액은 1 이상이어야 합니다."))
-    cur.execute("SELECT uid, money FROM economy")
-    for uid, money in cur.fetchall():
-        eco_set(uid, max(0, money - 금액))
-    log_admin_action(ctx.author.id, 0, "MONEY_ALL_TAKE", 금액)
-    await ctx.send(embed=ok("전체 차감 완료", f"모든 유저에게서 `{금액:,}원` 차감"))
+class AdminMoneySelectView(discord.ui.View):
+    def __init__(self, mode: str):
+        super().__init__(timeout=60)
+        self.add_item(AdminMoneyUserSelect(mode))
 
-@bot.command(name="경제초기화", aliases=["reseteco"])
-async def pfx_economy_reset(ctx: commands.Context):
-    if not await check_owner_context(ctx): return
-    await ctx.send(
-        embed=_e("⚠️ 경제 초기화 확인", "정말로 모든 경제 데이터를 초기화하시겠습니까?", C["red"]),
-        view=AdminResetConfirmView("economy")
+# ── 관리자 주식 종목 선택 드롭다운 ──
+class AdminStockSelectMenu(discord.ui.Select):
+    def __init__(self, action: str):
+        self.action = action
+        cur.execute("SELECT name, price FROM stocks ORDER BY name")
+        rows = cur.fetchall()
+        if not rows:
+            options = [discord.SelectOption(label="(종목 없음)", value="__none__")]
+        else:
+            options = [
+                discord.SelectOption(label=name, description=f"현재가: {price:,}원", emoji="📈")
+                for name, price in rows
+            ]
+        ph = {"price": "가격 설정할 종목", "delete": "삭제할 종목"}.get(action, "종목 선택")
+        super().__init__(placeholder=ph, options=options, min_values=1, max_values=1)
+
+    async def callback(self, itx: discord.Interaction):
+        name = self.values[0]
+        if name == "__none__":
+            return await itx.response.send_message(
+                embed=err("종목 없음", "등록된 주식 종목이 없습니다."), ephemeral=True
+            )
+        if self.action == "price":
+            await itx.response.send_modal(AdminStockPriceModal(name))
+        elif self.action == "delete":
+            cur.execute("DELETE FROM stocks WHERE name=?", (name,))
+            cur.execute("DELETE FROM portfolio WHERE stock=?", (name,))
+            cur.execute("DELETE FROM stock_history WHERE name=?", (name,))
+            conn.commit()
+            write_log(itx.user.id, None, f"주식삭제:{name}", None)
+            await itx.response.send_message(
+                embed=_e("🗑️  종목 삭제 완료",
+                         f"**{name}** 이(가) 삭제되었습니다.\n보유 포트폴리오에서도 제거됩니다.",
+                         C["orange"], "관리자 시스템"),
+                ephemeral=True
+            )
+
+class AdminStockSelectView(discord.ui.View):
+    def __init__(self, action: str):
+        super().__init__(timeout=60)
+        self.add_item(AdminStockSelectMenu(action))
+
+# ── 관리자 메인 패널 ──
+class AdminPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=180)
+
+    def _panel_embed(self) -> discord.Embed:
+        e = discord.Embed(
+            title="⚙️  관리자 패널",
+            description=(
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                "> 💰 **돈 관리** — 유저 자금 추가·차감·설정\n"
+                "> 📈 **주식 관리** — 종목 추가·삭제·가격 조정\n"
+                "> 👤 **유저 관리** — 유저 자산 조회\n"
+                "> 📊 **경제 로그** — 최근 관리자 조작 기록\n"
+                "━━━━━━━━━━━━━━━━━━━━━━"
+            ),
+            color=C["purple"],
+            timestamp=datetime.datetime.utcnow()
+        )
+        cur.execute("SELECT COUNT(*) FROM economy")
+        user_cnt = cur.fetchone()[0]
+        cur.execute("SELECT SUM(money) FROM economy")
+        total_money = cur.fetchone()[0] or 0
+        cur.execute("SELECT COUNT(*) FROM stocks")
+        stock_cnt = cur.fetchone()[0]
+        e.add_field(name="👥  등록 유저",  value=f"`{user_cnt}명`",        inline=True)
+        e.add_field(name="💵  총 유통 자금", value=f"`{total_money:,}원`",  inline=True)
+        e.add_field(name="📈  주식 종목 수", value=f"`{stock_cnt}개`",       inline=True)
+        e.set_footer(text="관리자 시스템 • Pollux")
+        return e
+
+    # ── 돈 관리 ──
+    @discord.ui.button(label="💰 돈 관리", style=discord.ButtonStyle.primary, row=0)
+    async def money_mgmt(self, itx: discord.Interaction, _: discord.ui.Button):
+        if not is_owner(itx.user.id):
+            return await itx.response.send_message(embed=admin_deny_embed(), ephemeral=True)
+        e = _e("💰  돈 관리", "아래 버튼으로 작업을 선택하세요.", C["purple"], "관리자 시스템")
+        await itx.response.send_message(embed=e, view=MoneyMgmtView(), ephemeral=True)
+
+    # ── 주식 관리 ──
+    @discord.ui.button(label="📈 주식 관리", style=discord.ButtonStyle.success, row=0)
+    async def stock_mgmt(self, itx: discord.Interaction, _: discord.ui.Button):
+        if not is_owner(itx.user.id):
+            return await itx.response.send_message(embed=admin_deny_embed(), ephemeral=True)
+        e = _e("📈  주식 관리", "아래 버튼으로 작업을 선택하세요.", C["orange"], "관리자 시스템")
+        await itx.response.send_message(embed=e, view=StockMgmtView(), ephemeral=True)
+
+    # ── 유저 관리 ──
+    @discord.ui.button(label="👤 유저 관리", style=discord.ButtonStyle.secondary, row=0)
+    async def user_mgmt(self, itx: discord.Interaction, _: discord.ui.Button):
+        if not is_owner(itx.user.id):
+            return await itx.response.send_message(embed=admin_deny_embed(), ephemeral=True)
+        e = _e("👤  유저 관리", "조회할 유저를 선택하세요.", C["blue"], "관리자 시스템")
+        await itx.response.send_message(embed=e, view=UserMgmtView(), ephemeral=True)
+
+    # ── 경제 로그 ──
+    @discord.ui.button(label="📊 경제 로그", style=discord.ButtonStyle.secondary, row=1)
+    async def eco_log(self, itx: discord.Interaction, _: discord.ui.Button):
+        if not is_owner(itx.user.id):
+            return await itx.response.send_message(embed=admin_deny_embed(), ephemeral=True)
+        cur.execute(
+            "SELECT admin_id, target_id, action, amount, created_at FROM admin_logs "
+            "ORDER BY created_at DESC LIMIT 15"
+        )
+        rows = cur.fetchall()
+        if not rows:
+            return await itx.response.send_message(
+                embed=_e("📊  로그 없음", "아직 관리자 조작 기록이 없습니다.", C["blue"]), ephemeral=True
+            )
+        lines = []
+        for admin_id, target_id, action, amount, ts in rows:
+            t = datetime.datetime.utcfromtimestamp(ts).strftime("%m/%d %H:%M")
+            amt_str = f" `{amount:,}원`" if amount is not None else ""
+            target_str = f" → <@{target_id}>" if target_id else ""
+            lines.append(f"`{t}` <@{admin_id}>{target_str} **{action}**{amt_str}")
+        await itx.response.send_message(
+            embed=_e("📊  관리자 조작 로그 (최근 15건)", "\n".join(lines), C["purple"], "관리자 시스템"),
+            ephemeral=True
+        )
+
+    # ── 새로고침 ──
+    @discord.ui.button(label="🔄 새로고침", style=discord.ButtonStyle.secondary, row=1)
+    async def refresh(self, itx: discord.Interaction, _: discord.ui.Button):
+        if not is_owner(itx.user.id):
+            return await itx.response.send_message(embed=admin_deny_embed(), ephemeral=True)
+        await itx.response.edit_message(embed=self._panel_embed(), view=self)
+
+    # ── 닫기 ──
+    @discord.ui.button(label="❌ 닫기", style=discord.ButtonStyle.danger, row=1)
+    async def close_panel(self, itx: discord.Interaction, _: discord.ui.Button):
+        await itx.response.edit_message(
+            embed=_e("⚙️  패널 종료", "관리자 패널을 닫았습니다.", C["blue"]), view=None
+        )
+
+# ── 돈 관리 서브뷰 ──
+class MoneyMgmtView(discord.ui.View):
+    def __init__(self): super().__init__(timeout=60)
+
+    @discord.ui.button(label="➕ 돈 추가", style=discord.ButtonStyle.success)
+    async def add(self, itx: discord.Interaction, _: discord.ui.Button):
+        await itx.response.send_message(
+            embed=_e("💰  돈 추가", "대상 유저를 선택하세요.", C["green"], "관리자 시스템"),
+            view=AdminMoneySelectView("add"), ephemeral=True
+        )
+
+    @discord.ui.button(label="➖ 돈 차감", style=discord.ButtonStyle.danger)
+    async def sub(self, itx: discord.Interaction, _: discord.ui.Button):
+        await itx.response.send_message(
+            embed=_e("💸  돈 차감", "대상 유저를 선택하세요.", C["red"], "관리자 시스템"),
+            view=AdminMoneySelectView("sub"), ephemeral=True
+        )
+
+    @discord.ui.button(label="🔧 돈 설정", style=discord.ButtonStyle.primary)
+    async def set_m(self, itx: discord.Interaction, _: discord.ui.Button):
+        await itx.response.send_message(
+            embed=_e("🔧  돈 설정", "대상 유저를 선택하세요.", C["purple"], "관리자 시스템"),
+            view=AdminMoneySelectView("set"), ephemeral=True
+        )
+
+    @discord.ui.button(label="🌐 전체 지급", style=discord.ButtonStyle.secondary)
+    async def give_all(self, itx: discord.Interaction, _: discord.ui.Button):
+        await itx.response.send_modal(BulkMoneyModal("add"))
+
+    @discord.ui.button(label="🌐 전체 차감", style=discord.ButtonStyle.secondary)
+    async def sub_all(self, itx: discord.Interaction, _: discord.ui.Button):
+        await itx.response.send_modal(BulkMoneyModal("sub"))
+
+    @discord.ui.button(label="🗑️ 경제 초기화", style=discord.ButtonStyle.danger, row=1)
+    async def reset_eco(self, itx: discord.Interaction, _: discord.ui.Button):
+        async def do_reset(i: discord.Interaction):
+            cur.execute("DELETE FROM economy")
+            conn.commit()
+            write_log(i.user.id, None, "경제전체초기화", None)
+            await i.followup.send(
+                embed=_e("🗑️  경제 초기화 완료", "모든 경제 데이터가 삭제되었습니다.", C["red"], "관리자 시스템"),
+                ephemeral=True
+            )
+        e = _e("⚠️  경제 초기화 확인",
+               "정말 **모든** 유저의 경제 데이터를 삭제하시겠습니까?\n이 작업은 **되돌릴 수 없습니다.**",
+               C["red"], "관리자 시스템")
+        await itx.response.send_message(embed=e, view=ConfirmView(do_reset), ephemeral=True)
+
+    @discord.ui.button(label="🗑️ 포트폴리오 초기화", style=discord.ButtonStyle.danger, row=1)
+    async def reset_portfolio(self, itx: discord.Interaction, _: discord.ui.Button):
+        async def do_reset(i: discord.Interaction):
+            cur.execute("DELETE FROM portfolio")
+            conn.commit()
+            write_log(i.user.id, None, "포트폴리오전체초기화", None)
+            await i.followup.send(
+                embed=_e("🗑️  포트폴리오 초기화 완료", "모든 보유 주식이 삭제되었습니다.", C["red"], "관리자 시스템"),
+                ephemeral=True
+            )
+        e = _e("⚠️  포트폴리오 초기화 확인",
+               "정말 **모든** 유저의 보유 주식을 삭제하시겠습니까?",
+               C["red"], "관리자 시스템")
+        await itx.response.send_message(embed=e, view=ConfirmView(do_reset), ephemeral=True)
+
+# ── 전체 지급/차감 모달 ──
+class BulkMoneyModal(discord.ui.Modal):
+    금액 = discord.ui.TextInput(label="금액 입력", placeholder="예: 100000", max_length=12)
+
+    def __init__(self, mode: str):
+        super().__init__(title=f"🌐 전체 {'지급' if mode == 'add' else '차감'}")
+        self.mode = mode
+
+    async def on_submit(self, itx: discord.Interaction):
+        try:
+            amount = int(self.금액.value)
+            if amount < 1: raise ValueError
+            if amount > MAX_AMOUNT: raise OverflowError
+        except OverflowError:
+            return await itx.response.send_message(
+                embed=err("금액 초과", f"최대 `{MAX_AMOUNT:,}원`까지 입력 가능합니다."), ephemeral=True
+            )
+        except ValueError:
+            return await itx.response.send_message(
+                embed=err("입력 오류", "1 이상의 정수를 입력하세요."), ephemeral=True
+            )
+        cur.execute("SELECT uid FROM economy")
+        uids = [r[0] for r in cur.fetchall()]
+        for uid in uids:
+            if self.mode == "add": eco_add(uid, amount)
+            else:                  eco_sub(uid, amount)
+        action = "전체지급" if self.mode == "add" else "전체차감"
+        write_log(itx.user.id, None, action, amount)
+        await itx.response.send_message(
+            embed=_e(f"🌐  {action} 완료",
+                     f"**{len(uids)}명**에게 `{amount:,}원` {'지급' if self.mode == 'add' else '차감'} 완료",
+                     C["purple"], "관리자 시스템"),
+            ephemeral=True
+        )
+
+# ── 주식 관리 서브뷰 ──
+class StockMgmtView(discord.ui.View):
+    def __init__(self): super().__init__(timeout=60)
+
+    @discord.ui.button(label="➕ 종목 추가", style=discord.ButtonStyle.success)
+    async def add_stock(self, itx: discord.Interaction, _: discord.ui.Button):
+        await itx.response.send_modal(AdminAddStockModal())
+
+    @discord.ui.button(label="🗑️ 종목 삭제", style=discord.ButtonStyle.danger)
+    async def del_stock(self, itx: discord.Interaction, _: discord.ui.Button):
+        await itx.response.send_message(
+            embed=_e("🗑️  종목 삭제", "삭제할 종목을 선택하세요.", C["red"], "관리자 시스템"),
+            view=AdminStockSelectView("delete"), ephemeral=True
+        )
+
+    @discord.ui.button(label="💲 가격 설정", style=discord.ButtonStyle.primary)
+    async def set_price(self, itx: discord.Interaction, _: discord.ui.Button):
+        await itx.response.send_message(
+            embed=_e("💲  가격 설정", "가격을 변경할 종목을 선택하세요.", C["orange"], "관리자 시스템"),
+            view=AdminStockSelectView("price"), ephemeral=True
+        )
+
+    @discord.ui.button(label="📈 전체 폭등", style=discord.ButtonStyle.success, row=1)
+    async def boom(self, itx: discord.Interaction, _: discord.ui.Button):
+        await itx.response.send_modal(BulkStockModal("up"))
+
+    @discord.ui.button(label="📉 전체 폭락", style=discord.ButtonStyle.danger, row=1)
+    async def crash(self, itx: discord.Interaction, _: discord.ui.Button):
+        await itx.response.send_modal(BulkStockModal("down"))
+
+    @discord.ui.button(label="🔄 주식 초기화", style=discord.ButtonStyle.danger, row=1)
+    async def reset_stocks(self, itx: discord.Interaction, _: discord.ui.Button):
+        async def do_reset(i: discord.Interaction):
+            cur.execute("DELETE FROM stocks")
+            cur.execute("DELETE FROM stock_history")
+            cur.execute("DELETE FROM portfolio")
+            conn.commit()
+            restore_default_stocks()
+            write_log(i.user.id, None, "주식전체초기화", None)
+            await i.followup.send(
+                embed=_e("🔄  주식 초기화 완료",
+                         "모든 주식 데이터가 삭제되고 기본 종목이 복원되었습니다.", C["orange"], "관리자 시스템"),
+                ephemeral=True
+            )
+        e = _e("⚠️  주식 초기화 확인",
+               "모든 주식·포트폴리오·히스토리가 삭제됩니다.\n기본 종목 5개가 재생성됩니다.",
+               C["red"], "관리자 시스템")
+        await itx.response.send_message(embed=e, view=ConfirmView(do_reset), ephemeral=True)
+
+# ── 전체 주식 폭등/폭락 모달 ──
+class BulkStockModal(discord.ui.Modal):
+    퍼센트 = discord.ui.TextInput(label="변동률 (%)", placeholder="예: 10  (1~100)", max_length=5)
+
+    def __init__(self, mode: str):
+        super().__init__(title=f"{'📈 전체 폭등' if mode == 'up' else '📉 전체 폭락'}")
+        self.mode = mode
+
+    async def on_submit(self, itx: discord.Interaction):
+        try:
+            pct = float(self.퍼센트.value)
+            if not (0 < pct <= 100): raise ValueError
+        except ValueError:
+            return await itx.response.send_message(
+                embed=err("입력 오류", "1 ~ 100 사이의 숫자를 입력하세요."), ephemeral=True
+            )
+        cur.execute("SELECT name, price FROM stocks")
+        rows = cur.fetchall()
+        for name, price in rows:
+            if self.mode == "up":
+                new_price = int(price * (1 + pct / 100))
+            else:
+                new_price = max(1, int(price * (1 - pct / 100)))
+            stock_set_price(name, new_price)
+            cur.execute(
+                "INSERT INTO stock_history (name, price, recorded_at) VALUES (?,?,?)",
+                (name, new_price, int(time.time()))
+            )
+        conn.commit()
+        action = f"전체폭등+{pct}%" if self.mode == "up" else f"전체폭락-{pct}%"
+        write_log(itx.user.id, None, action, int(pct))
+        sign = "▲" if self.mode == "up" else "▼"
+        color = C["green"] if self.mode == "up" else C["red"]
+        await itx.response.send_message(
+            embed=_e(f"{'📈' if self.mode == 'up' else '📉'}  전체 주가 {'폭등' if self.mode == 'up' else '폭락'}",
+                     f"모든 종목 `{sign} {pct}%` 변동 완료 ({len(rows)}종목)", color, "관리자 시스템"),
+            ephemeral=True
+        )
+
+# ── 유저 관리 서브뷰 ──
+class UserMgmtView(discord.ui.View):
+    def __init__(self): super().__init__(timeout=60)
+
+    @discord.ui.select(cls=discord.ui.UserSelect, placeholder="조회할 유저를 선택하세요")
+    async def select_user(self, itx: discord.Interaction, select: discord.ui.UserSelect):
+        user = select.values[0]
+        uid  = user.id
+
+        cash  = eco_get(uid)
+        daily = eco_get_daily(uid)
+        daily_str = (datetime.datetime.utcfromtimestamp(daily).strftime("%Y/%m/%d %H:%M UTC")
+                     if daily else "없음")
+
+        cur.execute("SELECT stock, amount, buy_price FROM portfolio WHERE uid=?", (uid,))
+        port_rows = cur.fetchall()
+        total_stock = 0
+        port_lines  = []
+        for stock, amount, avg in port_rows:
+            cur_p = stock_price(stock) or 0
+            asset = cur_p * amount
+            profit = ((cur_p - avg) / avg * 100) if avg else 0
+            total_stock += asset
+            port_lines.append(
+                f"> **{stock}** {amount}주 | 현재가 `{cur_p:,}원` | 수익률 `{profit:+.2f}%`"
+            )
+
+        e = _e(f"👤  {user} 자산 조회", color=C["blue"], footer="관리자 시스템")
+        e.set_thumbnail(url=user.display_avatar.url)
+        e.add_field(name="🪪  ID",       value=f"`{uid}`",                inline=True)
+        e.add_field(name="💵  현금",      value=f"`{cash:,}원`",           inline=True)
+        e.add_field(name="📈  주식 자산", value=f"`{total_stock:,}원`",    inline=True)
+        e.add_field(name="💎  총 자산",   value=f"`{cash + total_stock:,}원`", inline=True)
+        e.add_field(name="📅  마지막 출석", value=daily_str,               inline=True)
+        if port_lines:
+            e.add_field(name="💼  보유 종목", value="\n".join(port_lines)[:1020], inline=False)
+        else:
+            e.add_field(name="💼  보유 종목", value="없음", inline=False)
+        await itx.response.send_message(embed=e, ephemeral=True)
+
+# ============================================================
+# =====================  ADMIN SLASH COMMANDS  ================
+# ============================================================
+
+def _admin_check(itx: discord.Interaction) -> bool:
+    return is_owner(itx.user.id)
+
+@bot.tree.command(name="관리자패널", description="[오너 전용] 관리자 패널을 엽니다.")
+async def cmd_admin_panel(itx: discord.Interaction):
+    if not _admin_check(itx):
+        return await itx.response.send_message(embed=admin_deny_embed(), ephemeral=True)
+    view = AdminPanelView()
+    await itx.response.send_message(embed=view._panel_embed(), view=view, ephemeral=True)
+
+@bot.tree.command(name="관리자돈추가", description="[오너 전용] 유저에게 돈을 추가합니다.")
+async def cmd_admin_add(itx: discord.Interaction, 유저: discord.Member, 금액: int):
+    if not _admin_check(itx): return await itx.response.send_message(embed=admin_deny_embed(), ephemeral=True)
+    if 금액 < 1: return await itx.response.send_message(embed=err("입력 오류", "1 이상 입력하세요."), ephemeral=True)
+    if 금액 > MAX_AMOUNT: return await itx.response.send_message(embed=err("금액 초과", f"최대 `{MAX_AMOUNT:,}원`"), ephemeral=True)
+    before = eco_get(유저.id); eco_add(유저.id, 금액); after = eco_get(유저.id)
+    write_log(itx.user.id, 유저.id, "돈추가", 금액)
+    await itx.response.send_message(
+        embed=_e("💰  돈 추가 완료", f"**대상:** {유저.mention}\n`{before:,}원` → `{after:,}원`", C["purple"], "관리자 시스템")
     )
 
-@bot.command(name="포트폴리오초기화", aliases=["resetport"])
-async def pfx_portfolio_reset(ctx: commands.Context):
-    if not await check_owner_context(ctx): return
-    await ctx.send(
-        embed=_e("⚠️ 포트폴리오 초기화 확인", "정말로 모든 포트폴리오 데이터를 초기화하시겠습니까?", C["red"]),
-        view=AdminResetConfirmView("portfolio")
+@bot.tree.command(name="관리자돈차감", description="[오너 전용] 유저의 돈을 차감합니다.")
+async def cmd_admin_sub(itx: discord.Interaction, 유저: discord.Member, 금액: int):
+    if not _admin_check(itx): return await itx.response.send_message(embed=admin_deny_embed(), ephemeral=True)
+    if 금액 < 1: return await itx.response.send_message(embed=err("입력 오류", "1 이상 입력하세요."), ephemeral=True)
+    before = eco_get(유저.id); eco_sub(유저.id, 금액); after = eco_get(유저.id)
+    write_log(itx.user.id, 유저.id, "돈차감", 금액)
+    await itx.response.send_message(
+        embed=_e("💸  돈 차감 완료", f"**대상:** {유저.mention}\n`{before:,}원` → `{after:,}원`", C["purple"], "관리자 시스템")
     )
 
-@bot.command(name="주식추가", aliases=["addstock"])
-async def pfx_stock_add(ctx: commands.Context, 종목명: str, 가격: int):
-    if not await check_owner_context(ctx): return
-    if 가격 <= 0: return await ctx.send(embed=err("오류", "가격은 1 이상이어야 합니다."))
-    cur.execute("INSERT OR REPLACE INTO stocks VALUES (?,?)", (종목명, 가격))
+@bot.tree.command(name="관리자돈설정", description="[오너 전용] 유저의 돈을 강제 설정합니다.")
+async def cmd_admin_set(itx: discord.Interaction, 유저: discord.Member, 금액: int):
+    if not _admin_check(itx): return await itx.response.send_message(embed=admin_deny_embed(), ephemeral=True)
+    if 금액 < 0: return await itx.response.send_message(embed=err("입력 오류", "0 이상 입력하세요."), ephemeral=True)
+    if 금액 > MAX_AMOUNT: return await itx.response.send_message(embed=err("금액 초과", f"최대 `{MAX_AMOUNT:,}원`"), ephemeral=True)
+    before = eco_get(유저.id); eco_set(유저.id, 금액)
+    write_log(itx.user.id, 유저.id, "돈설정", 금액)
+    await itx.response.send_message(
+        embed=_e("🔧  돈 설정 완료", f"**대상:** {유저.mention}\n`{before:,}원` → `{금액:,}원`", C["purple"], "관리자 시스템")
+    )
+
+@bot.tree.command(name="전체지급", description="[오너 전용] 모든 유저에게 돈을 지급합니다.")
+async def cmd_give_all(itx: discord.Interaction, 금액: int):
+    if not _admin_check(itx): return await itx.response.send_message(embed=admin_deny_embed(), ephemeral=True)
+    if 금액 < 1: return await itx.response.send_message(embed=err("입력 오류", "1 이상 입력하세요."), ephemeral=True)
+    if 금액 > MAX_AMOUNT: return await itx.response.send_message(embed=err("금액 초과", f"최대 `{MAX_AMOUNT:,}원`"), ephemeral=True)
+    await itx.response.defer()
+    cur.execute("SELECT uid FROM economy"); uids = [r[0] for r in cur.fetchall()]
+    for uid in uids: eco_add(uid, 금액)
+    write_log(itx.user.id, None, "전체지급", 금액)
+    await itx.followup.send(embed=_e("🌐  전체 지급 완료", f"**{len(uids)}명**에게 `{금액:,}원` 지급", C["purple"], "관리자 시스템"))
+
+@bot.tree.command(name="전체차감", description="[오너 전용] 모든 유저의 돈을 차감합니다.")
+async def cmd_sub_all(itx: discord.Interaction, 금액: int):
+    if not _admin_check(itx): return await itx.response.send_message(embed=admin_deny_embed(), ephemeral=True)
+    if 금액 < 1: return await itx.response.send_message(embed=err("입력 오류", "1 이상 입력하세요."), ephemeral=True)
+    await itx.response.defer()
+    cur.execute("SELECT uid FROM economy"); uids = [r[0] for r in cur.fetchall()]
+    for uid in uids: eco_sub(uid, 금액)
+    write_log(itx.user.id, None, "전체차감", 금액)
+    await itx.followup.send(embed=_e("🌐  전체 차감 완료", f"**{len(uids)}명**에서 `{금액:,}원` 차감", C["purple"], "관리자 시스템"))
+
+@bot.tree.command(name="경제초기화", description="[오너 전용] 모든 경제 데이터를 초기화합니다.")
+async def cmd_eco_reset(itx: discord.Interaction):
+    if not _admin_check(itx): return await itx.response.send_message(embed=admin_deny_embed(), ephemeral=True)
+    async def do_reset(i: discord.Interaction):
+        cur.execute("DELETE FROM economy"); conn.commit()
+        write_log(i.user.id, None, "경제전체초기화", None)
+        await i.followup.send(embed=_e("🗑️  완료", "경제 데이터가 초기화되었습니다.", C["red"], "관리자 시스템"), ephemeral=True)
+    await itx.response.send_message(
+        embed=_e("⚠️  확인 필요", "정말 **모든** 경제 데이터를 삭제하시겠습니까?", C["red"]),
+        view=ConfirmView(do_reset), ephemeral=True
+    )
+
+@bot.tree.command(name="포트폴리오초기화", description="[오너 전용] 모든 보유 주식을 초기화합니다.")
+async def cmd_port_reset(itx: discord.Interaction):
+    if not _admin_check(itx): return await itx.response.send_message(embed=admin_deny_embed(), ephemeral=True)
+    async def do_reset(i: discord.Interaction):
+        cur.execute("DELETE FROM portfolio"); conn.commit()
+        write_log(i.user.id, None, "포트폴리오초기화", None)
+        await i.followup.send(embed=_e("🗑️  완료", "모든 보유 주식이 초기화되었습니다.", C["red"], "관리자 시스템"), ephemeral=True)
+    await itx.response.send_message(
+        embed=_e("⚠️  확인 필요", "정말 모든 포트폴리오를 삭제하시겠습니까?", C["red"]),
+        view=ConfirmView(do_reset), ephemeral=True
+    )
+
+@bot.tree.command(name="주식추가", description="[오너 전용] 새 주식 종목을 추가합니다.")
+async def cmd_add_stock(itx: discord.Interaction, 종목명: str, 가격: int):
+    if not _admin_check(itx): return await itx.response.send_message(embed=admin_deny_embed(), ephemeral=True)
+    if 가격 < 1: return await itx.response.send_message(embed=err("입력 오류", "1 이상 입력하세요."), ephemeral=True)
+    if 가격 > MAX_AMOUNT: return await itx.response.send_message(embed=err("금액 초과", f"최대 `{MAX_AMOUNT:,}원`"), ephemeral=True)
+    if stock_price(종목명) is not None:
+        return await itx.response.send_message(embed=err("종목 중복", f"**{종목명}** 은 이미 존재합니다."), ephemeral=True)
+    cur.execute("INSERT INTO stocks VALUES (?,?)", (종목명, 가격))
+    cur.execute("INSERT INTO stock_history (name, price, recorded_at) VALUES (?,?,?)", (종목명, 가격, int(time.time())))
     conn.commit()
-    log_admin_action(ctx.author.id, 0, f"STOCK_ADD {종목명}", 가격)
-    await ctx.send(embed=ok("주식 추가 완료", f"**{종목명}** 종목 추가 (가격: `{가격:,}원`)"))
+    write_log(itx.user.id, None, f"주식추가:{종목명}", 가격)
+    await itx.response.send_message(embed=_e("📈  종목 추가", f"**{종목명}** `{가격:,}원` 추가 완료", C["green"], "관리자 시스템"))
 
-@bot.command(name="주식삭제", aliases=["removestock"])
-async def pfx_stock_remove(ctx: commands.Context, 종목명: str):
-    if not await check_owner_context(ctx): return
-    if not stock_price(종목명): return await ctx.send(embed=err("종목 없음", f"'{종목명}' 종목이 존재하지 않습니다."))
+@bot.tree.command(name="주식삭제", description="[오너 전용] 주식 종목을 삭제합니다.")
+async def cmd_del_stock(itx: discord.Interaction, 종목명: str):
+    if not _admin_check(itx): return await itx.response.send_message(embed=admin_deny_embed(), ephemeral=True)
+    if stock_price(종목명) is None:
+        return await itx.response.send_message(embed=err("종목 없음", f"**{종목명}** 은 존재하지 않는 종목입니다."), ephemeral=True)
     cur.execute("DELETE FROM stocks WHERE name=?", (종목명,))
     cur.execute("DELETE FROM portfolio WHERE stock=?", (종목명,))
+    cur.execute("DELETE FROM stock_history WHERE name=?", (종목명,))
     conn.commit()
-    log_admin_action(ctx.author.id, 0, f"STOCK_REMOVE {종목명}")
-    await ctx.send(embed=ok("주식 삭제 완료", f"**{종목명}** 종목 삭제"))
+    write_log(itx.user.id, None, f"주식삭제:{종목명}", None)
+    await itx.response.send_message(embed=_e("🗑️  종목 삭제", f"**{종목명}** 삭제 완료", C["orange"], "관리자 시스템"))
 
-@bot.command(name="주식가격설정", aliases=["setstockprice"])
-async def pfx_stock_set_price(ctx: commands.Context, 종목: str, 가격: int):
-    if not await check_owner_context(ctx): return
-    if 가격 <= 0: return await ctx.send(embed=err("오류", "가격은 1 이상이어야 합니다."))
-    if not stock_price(종목): return await ctx.send(embed=err("종목 없음", f"'{종목}' 종목이 존재하지 않습니다."))
-    stock_set_price(종목, 가격)
-    log_admin_action(ctx.author.id, 0, f"STOCK_SET_PRICE {종목}", 가격)
-    await ctx.send(embed=ok("가격 설정 완료", f"**{종목}** 가격을 `{가격:,}원`으로 설정"))
+@bot.tree.command(name="주식가격설정", description="[오너 전용] 주식 가격을 강제 설정합니다.")
+async def cmd_set_stock_price(itx: discord.Interaction, 종목명: str, 가격: int):
+    if not _admin_check(itx): return await itx.response.send_message(embed=admin_deny_embed(), ephemeral=True)
+    if stock_price(종목명) is None:
+        return await itx.response.send_message(embed=err("종목 없음", f"**{종목명}** 은 존재하지 않습니다."), ephemeral=True)
+    if 가격 < 1: return await itx.response.send_message(embed=err("입력 오류", "최소 1원 이상입니다."), ephemeral=True)
+    old = stock_price(종목명); stock_set_price(종목명, 가격)
+    write_log(itx.user.id, None, f"주식가격설정:{종목명}", 가격)
+    await itx.response.send_message(embed=_e("💲  가격 설정", f"**{종목명}** `{old:,}원` → `{가격:,}원`", C["orange"], "관리자 시스템"))
 
-@bot.command(name="주식전체폭등", aliases=["allrise"])
-async def pfx_stock_all_rise(ctx: commands.Context, 퍼센트: float):
-    if not await check_owner_context(ctx): return
+@bot.tree.command(name="주식전체폭등", description="[오너 전용] 모든 주식을 일정 % 올립니다.")
+async def cmd_boom_all(itx: discord.Interaction, 퍼센트: float):
+    if not _admin_check(itx): return await itx.response.send_message(embed=admin_deny_embed(), ephemeral=True)
+    if not (0 < 퍼센트 <= 100): return await itx.response.send_message(embed=err("입력 오류", "1~100 사이 입력"), ephemeral=True)
     cur.execute("SELECT name, price FROM stocks")
     for name, price in cur.fetchall():
-        new_price = max(1, int(price * (1 + 퍼센트/100)))
-        stock_set_price(name, new_price)
-    log_admin_action(ctx.author.id, 0, "STOCK_ALL_RISE", int(퍼센트))
-    await ctx.send(embed=ok("전체 폭등 완료", f"모든 주식이 `{퍼센트}%` 상승했습니다."))
+        np = int(price * (1 + 퍼센트 / 100))
+        stock_set_price(name, np)
+        cur.execute("INSERT INTO stock_history (name, price, recorded_at) VALUES (?,?,?)", (name, np, int(time.time())))
+    conn.commit(); write_log(itx.user.id, None, f"전체폭등+{퍼센트}%", int(퍼센트))
+    await itx.response.send_message(embed=_e("📈  전체 폭등", f"모든 종목 `▲ {퍼센트}%` 상승", C["green"], "관리자 시스템"))
 
-@bot.command(name="주식전체폭락", aliases=["allfall"])
-async def pfx_stock_all_fall(ctx: commands.Context, 퍼센트: float):
-    if not await check_owner_context(ctx): return
+@bot.tree.command(name="주식전체폭락", description="[오너 전용] 모든 주식을 일정 % 내립니다.")
+async def cmd_crash_all(itx: discord.Interaction, 퍼센트: float):
+    if not _admin_check(itx): return await itx.response.send_message(embed=admin_deny_embed(), ephemeral=True)
+    if not (0 < 퍼센트 <= 100): return await itx.response.send_message(embed=err("입력 오류", "1~100 사이 입력"), ephemeral=True)
     cur.execute("SELECT name, price FROM stocks")
     for name, price in cur.fetchall():
-        new_price = max(1, int(price * (1 - 퍼센트/100)))
-        stock_set_price(name, new_price)
-    log_admin_action(ctx.author.id, 0, "STOCK_ALL_FALL", int(퍼센트))
-    await ctx.send(embed=ok("전체 폭락 완료", f"모든 주식이 `{퍼센트}%` 하락했습니다."))
+        np = max(1, int(price * (1 - 퍼센트 / 100)))
+        stock_set_price(name, np)
+        cur.execute("INSERT INTO stock_history (name, price, recorded_at) VALUES (?,?,?)", (name, np, int(time.time())))
+    conn.commit(); write_log(itx.user.id, None, f"전체폭락-{퍼센트}%", int(퍼센트))
+    await itx.response.send_message(embed=_e("📉  전체 폭락", f"모든 종목 `▼ {퍼센트}%` 하락", C["red"], "관리자 시스템"))
 
-@bot.command(name="주식초기화", aliases=["resetstock"])
-async def pfx_stock_reset(ctx: commands.Context):
-    if not await check_owner_context(ctx): return
-    await ctx.send(
-        embed=_e("⚠️ 주식 초기화 확인", "정말로 모든 주식 데이터를 초기화하시겠습니까?", C["red"]),
-        view=AdminResetConfirmView("stock")
+@bot.tree.command(name="주식초기화", description="[오너 전용] 모든 주식을 삭제하고 기본 종목을 복원합니다.")
+async def cmd_stock_reset(itx: discord.Interaction):
+    if not _admin_check(itx): return await itx.response.send_message(embed=admin_deny_embed(), ephemeral=True)
+    async def do_reset(i: discord.Interaction):
+        cur.execute("DELETE FROM stocks"); cur.execute("DELETE FROM stock_history")
+        cur.execute("DELETE FROM portfolio"); conn.commit()
+        restore_default_stocks()
+        write_log(i.user.id, None, "주식전체초기화", None)
+        await i.followup.send(embed=_e("🔄  주식 초기화 완료", "기본 종목 5개가 복원되었습니다.", C["orange"], "관리자 시스템"), ephemeral=True)
+    await itx.response.send_message(
+        embed=_e("⚠️  확인 필요", "모든 주식·히스토리·포트폴리오가 삭제됩니다.", C["red"]),
+        view=ConfirmView(do_reset), ephemeral=True
     )
+
+@bot.tree.command(name="유저정보", description="[오너 전용] 유저의 경제 정보를 조회합니다.")
+async def cmd_user_info(itx: discord.Interaction, 유저: discord.Member):
+    if not _admin_check(itx): return await itx.response.send_message(embed=admin_deny_embed(), ephemeral=True)
+    uid = 유저.id; cash = eco_get(uid)
+    daily = eco_get_daily(uid)
+    daily_str = datetime.datetime.utcfromtimestamp(daily).strftime("%Y/%m/%d %H:%M UTC") if daily else "없음"
+    cur.execute("SELECT stock, amount, buy_price FROM portfolio WHERE uid=?", (uid,))
+    port_rows = cur.fetchall()
+    total_stock = 0; port_lines = []
+    for stock, amount, avg in port_rows:
+        cur_p = stock_price(stock) or 0; asset = cur_p * amount
+        profit = ((cur_p - avg) / avg * 100) if avg else 0
+        total_stock += asset
+        port_lines.append(f"> **{stock}** {amount}주 | `{cur_p:,}원` | `{profit:+.2f}%`")
+    e = _e(f"👤  {유저} 자산 조회", color=C["blue"], footer="관리자 시스템")
+    e.set_thumbnail(url=유저.display_avatar.url)
+    e.add_field(name="🪪  ID",       value=f"`{uid}`",                    inline=True)
+    e.add_field(name="💵  현금",      value=f"`{cash:,}원`",               inline=True)
+    e.add_field(name="📈  주식 자산", value=f"`{total_stock:,}원`",        inline=True)
+    e.add_field(name="💎  총 자산",   value=f"`{cash + total_stock:,}원`", inline=True)
+    e.add_field(name="📅  마지막 출석", value=daily_str,                   inline=True)
+    e.add_field(name="💼  보유 종목", value="\n".join(port_lines)[:1020] if port_lines else "없음", inline=False)
+    await itx.response.send_message(embed=e, ephemeral=True)
+
+@bot.tree.command(name="경제로그", description="[오너 전용] 최근 관리자 조작 로그를 봅니다.")
+async def cmd_eco_log(itx: discord.Interaction):
+    if not _admin_check(itx): return await itx.response.send_message(embed=admin_deny_embed(), ephemeral=True)
+    cur.execute("SELECT admin_id, target_id, action, amount, created_at FROM admin_logs ORDER BY created_at DESC LIMIT 20")
+    rows = cur.fetchall()
+    if not rows:
+        return await itx.response.send_message(embed=_e("📊  로그 없음", "기록이 없습니다.", C["blue"]), ephemeral=True)
+    lines = []
+    for admin_id, target_id, action, amount, ts in rows:
+        t = datetime.datetime.utcfromtimestamp(ts).strftime("%m/%d %H:%M")
+        amt_str = f" `{amount:,}원`" if amount is not None else ""
+        target_str = f" → <@{target_id}>" if target_id else ""
+        lines.append(f"`{t}` <@{admin_id}>{target_str} **{action}**{amt_str}")
+    await itx.response.send_message(
+        embed=_e("📊  관리자 로그 (최근 20건)", "\n".join(lines), C["purple"], "관리자 시스템"), ephemeral=True
+    )
+
+@bot.tree.command(name="관리자도움말", description="[오너 전용] 관리자 명령어 목록을 봅니다.")
+async def cmd_admin_help(itx: discord.Interaction):
+    if not _admin_check(itx): return await itx.response.send_message(embed=admin_deny_embed(), ephemeral=True)
+    e = discord.Embed(title="⚙️  관리자 명령어 목록", color=C["purple"],
+                      timestamp=datetime.datetime.utcnow())
+    e.add_field(name="💰  돈 관리", value=(
+        "> `/관리자돈추가` `/관리자돈차감` `/관리자돈설정`\n"
+        "> `/전체지급` `/전체차감`\n"
+        "> `/경제초기화` `/포트폴리오초기화`"
+    ), inline=False)
+    e.add_field(name="📈  주식 관리", value=(
+        "> `/주식추가` `/주식삭제` `/주식가격설정`\n"
+        "> `/주식전체폭등` `/주식전체폭락` `/주식초기화`"
+    ), inline=False)
+    e.add_field(name="👤  유저·로그", value=(
+        "> `/유저정보` `/경제로그`"
+    ), inline=False)
+    e.add_field(name="⚙️  패널", value=(
+        "> `/관리자패널` — 버튼 기반 통합 패널\n"
+        "> prefix: `!관리자패널`"
+    ), inline=False)
+    e.set_footer(text="관리자 시스템 • OWNER_ID 보유자만 사용 가능")
+    await itx.response.send_message(embed=e, ephemeral=True)
+
+# ── 관리자 prefix 명령어 ──
+
+@bot.command(name="관리자패널", aliases=["adminpanel"])
+async def pfx_admin_panel(ctx: commands.Context):
+    if not is_owner(ctx.author.id):
+        return await ctx.send(embed=admin_deny_embed())
+    view = AdminPanelView()
+    await ctx.send(embed=view._panel_embed(), view=view)
+
+@bot.command(name="관리자돈추가")
+async def pfx_admin_add(ctx: commands.Context, 유저: discord.Member, 금액: int):
+    if not is_owner(ctx.author.id): return await ctx.send(embed=admin_deny_embed())
+    if 금액 < 1: return await ctx.send(embed=err("입력 오류", "1 이상 입력하세요."))
+    if 금액 > MAX_AMOUNT: return await ctx.send(embed=err("금액 초과", f"최대 `{MAX_AMOUNT:,}원`"))
+    before = eco_get(유저.id); eco_add(유저.id, 금액)
+    write_log(ctx.author.id, 유저.id, "돈추가", 금액)
+    await ctx.send(embed=_e("💰  돈 추가 완료", f"{유저.mention}: `{before:,}원` → `{eco_get(유저.id):,}원`", C["purple"], "관리자 시스템"))
+
+@bot.command(name="관리자돈차감")
+async def pfx_admin_sub(ctx: commands.Context, 유저: discord.Member, 금액: int):
+    if not is_owner(ctx.author.id): return await ctx.send(embed=admin_deny_embed())
+    if 금액 < 1: return await ctx.send(embed=err("입력 오류", "1 이상 입력하세요."))
+    before = eco_get(유저.id); eco_sub(유저.id, 금액)
+    write_log(ctx.author.id, 유저.id, "돈차감", 금액)
+    await ctx.send(embed=_e("💸  돈 차감 완료", f"{유저.mention}: `{before:,}원` → `{eco_get(유저.id):,}원`", C["purple"], "관리자 시스템"))
+
+@bot.command(name="관리자돈설정")
+async def pfx_admin_set(ctx: commands.Context, 유저: discord.Member, 금액: int):
+    if not is_owner(ctx.author.id): return await ctx.send(embed=admin_deny_embed())
+    if 금액 < 0: return await ctx.send(embed=err("입력 오류", "0 이상 입력하세요."))
+    if 금액 > MAX_AMOUNT: return await ctx.send(embed=err("금액 초과", f"최대 `{MAX_AMOUNT:,}원`"))
+    before = eco_get(유저.id); eco_set(유저.id, 금액)
+    write_log(ctx.author.id, 유저.id, "돈설정", 금액)
+    await ctx.send(embed=_e("🔧  돈 설정", f"{유저.mention}: `{before:,}원` → `{금액:,}원`", C["purple"], "관리자 시스템"))
+
+@bot.command(name="전체지급")
+async def pfx_give_all(ctx: commands.Context, 금액: int):
+    if not is_owner(ctx.author.id): return await ctx.send(embed=admin_deny_embed())
+    if 금액 < 1: return await ctx.send(embed=err("입력 오류", "1 이상 입력하세요."))
+    if 금액 > MAX_AMOUNT: return await ctx.send(embed=err("금액 초과", f"최대 `{MAX_AMOUNT:,}원`"))
+    cur.execute("SELECT uid FROM economy"); uids = [r[0] for r in cur.fetchall()]
+    for uid in uids: eco_add(uid, 금액)
+    write_log(ctx.author.id, None, "전체지급", 금액)
+    await ctx.send(embed=_e("🌐  전체 지급", f"**{len(uids)}명**에게 `{금액:,}원` 지급", C["purple"], "관리자 시스템"))
+
+@bot.command(name="전체차감")
+async def pfx_sub_all(ctx: commands.Context, 금액: int):
+    if not is_owner(ctx.author.id): return await ctx.send(embed=admin_deny_embed())
+    if 금액 < 1: return await ctx.send(embed=err("입력 오류", "1 이상 입력하세요."))
+    cur.execute("SELECT uid FROM economy"); uids = [r[0] for r in cur.fetchall()]
+    for uid in uids: eco_sub(uid, 금액)
+    write_log(ctx.author.id, None, "전체차감", 금액)
+    await ctx.send(embed=_e("🌐  전체 차감", f"**{len(uids)}명**에서 `{금액:,}원` 차감", C["purple"], "관리자 시스템"))
 
 @bot.command(name="유저정보", aliases=["userinfo"])
 async def pfx_user_info(ctx: commands.Context, 유저: discord.Member):
-    if not await check_owner_context(ctx): return
-    try:
-        uid = 유저.id
-        money = eco_get(uid)
-        last_daily_ts = eco_get_daily(uid)
-        last_daily_str = "기록 없음"
-        if last_daily_ts:
-            last_daily_str = f"<t:{last_daily_ts}:F>"
+    if not is_owner(ctx.author.id): return await ctx.send(embed=admin_deny_embed())
+    uid = 유저.id; cash = eco_get(uid)
+    cur.execute("SELECT stock, amount, buy_price FROM portfolio WHERE uid=?", (uid,))
+    port_rows = cur.fetchall(); total_stock = 0; port_lines = []
+    for stock, amount, avg in port_rows:
+        cur_p = stock_price(stock) or 0; asset = cur_p * amount
+        profit = ((cur_p - avg) / avg * 100) if avg else 0
+        total_stock += asset
+        port_lines.append(f"> **{stock}** {amount}주 | `{cur_p:,}원` | `{profit:+.2f}%`")
+    e = _e(f"👤  {유저} 자산", color=C["blue"], footer="관리자 시스템")
+    e.set_thumbnail(url=유저.display_avatar.url)
+    e.add_field(name="💵  현금",  value=f"`{cash:,}원`",               inline=True)
+    e.add_field(name="📈  주식",  value=f"`{total_stock:,}원`",        inline=True)
+    e.add_field(name="💎  합계",  value=f"`{cash + total_stock:,}원`", inline=True)
+    e.add_field(name="💼  종목",  value="\n".join(port_lines)[:1020] if port_lines else "없음", inline=False)
+    await ctx.send(embed=e)
 
-        cur.execute("SELECT stock, amount FROM portfolio WHERE uid=?", (uid,))
-        portfolio = cur.fetchall()
-        total_stock_value = 0
-        stock_list = ""
-        if portfolio:
-            for stock, amount in portfolio:
-                price = stock_price(stock) or 0
-                val = price * amount
-                total_stock_value += val
-                stock_list += f"**{stock}**: `{amount}주` (평가액: `{val:,}원`)\n"
-        else:
-            stock_list = "보유 주식 없음"
-
-        e = discord.Embed(title="👤 유저 정보", color=C["purple"], timestamp=datetime.datetime.utcnow())
-        e.set_thumbnail(url=유저.display_avatar.url)
-        e.add_field(name="🆔 유저", value=유저.mention, inline=False)
-        e.add_field(name="💰 현금", value=f"`{money:,}원`", inline=True)
-        e.add_field(name="📊 주식 자산", value=f"`{total_stock_value:,}원`", inline=True)
-        e.add_field(name="💎 총 자산", value=f"`{money + total_stock_value:,}원`", inline=True)
-        e.add_field(name="📅 마지막 출석", value=last_daily_str, inline=False)
-        e.add_field(name="📈 보유 종목", value=stock_list, inline=False)
-        e.set_footer(text="경제·주식 시스템")
-        await ctx.send(embed=e)
-    except Exception as e:
-        await ctx.send(embed=err("오류", f"처리 중 오류 발생: {e}"))
-
-@bot.command(name="경제로그", aliases=["economylog"])
-async def pfx_economy_log(ctx: commands.Context):
-    if not await check_owner_context(ctx): return
-    try:
-        cur.execute("SELECT admin_id, target_id, action, amount, created_at FROM admin_logs ORDER BY id DESC LIMIT 15")
-        rows = cur.fetchall()
-        if not rows:
-            return await ctx.send(embed=_e("📋 경제 로그", "기록된 로그가 없습니다.", C["blue"]))
-        
-        log_text = ""
-        for admin_id, target_id, action, amount, ts in rows:
-            time_str = f"<t:{ts}:R>"
-            log_text += f"👤 <@{admin_id}> → "
-            if target_id != 0:
-                log_text += f"<@{target_id}> "
-            log_text += f"**{action}**"
-            if amount:
-                log_text += f" (`{amount:,}`)"
-            log_text += f" {time_str}\n"
-        
-        await ctx.send(embed=_e("📋 최근 관리자 로그", log_text, C["purple"]))
-    except Exception as e:
-        await ctx.send(embed=err("오류", f"로그 조회 중 오류 발생: {e}"))
+@bot.command(name="경제로그", aliases=["adminlog"])
+async def pfx_eco_log(ctx: commands.Context):
+    if not is_owner(ctx.author.id): return await ctx.send(embed=admin_deny_embed())
+    cur.execute("SELECT admin_id, target_id, action, amount, created_at FROM admin_logs ORDER BY created_at DESC LIMIT 20")
+    rows = cur.fetchall()
+    if not rows: return await ctx.send(embed=_e("📊  로그 없음", "기록이 없습니다.", C["blue"]))
+    lines = []
+    for admin_id, target_id, action, amount, ts in rows:
+        t = datetime.datetime.utcfromtimestamp(ts).strftime("%m/%d %H:%M")
+        amt_str = f" `{amount:,}원`" if amount is not None else ""
+        target_str = f" → <@{target_id}>" if target_id else ""
+        lines.append(f"`{t}` <@{admin_id}>{target_str} **{action}**{amt_str}")
+    await ctx.send(embed=_e("📊  관리자 로그", "\n".join(lines), C["purple"], "관리자 시스템"))
 
 # ============================================================
 # =========================  EVENTS  =========================
@@ -1668,12 +1689,12 @@ async def on_ready():
     init_db()
     await bot.tree.sync()
     bot.loop.create_task(stock_loop())
-    bot.loop.create_task(cleanup_history_loop())
-    
     print(f"✅  {bot.user} ({bot.user.id}) 로그인 완료")
-    print(f"👑  관리자 ID: {OWNER_IDS}")
-    print("📈  주식 자동 변동 루프 시작 (1분 간격)")
-    print("🧹  주식 히스토리 정리 루프 시작 (1시간 간격)")
+    print("📈  주식 자동 변동 루프 시작 (5분 간격)")
+    if OWNER_IDS:
+        print(f"👑  오너 ID: {', '.join(str(i) for i in OWNER_IDS)}")
+    else:
+        print("⚠️  OWNER_ID 환경변수가 설정되지 않았습니다. 관리자 기능을 사용할 수 없습니다.")
 
 # ================== RUN ==================
 if __name__ == "__main__":
