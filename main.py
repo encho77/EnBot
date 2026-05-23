@@ -1,187 +1,616 @@
 # ================== IMPORT ==================
-import discord
-from discord.ext import commands
-from discord import app_commands
-import os
-import sqlite3
+import asyncio
 import datetime
+import os
 import random
+import sqlite3
 import time
-from flask import Flask, jsonify
 from threading import Thread
 
+import discord
+from discord.ext import commands
+from flask import Flask, jsonify
+
 # ================== CONFIG ==================
-TOKEN = os.getenv("TOKEN")
+TOKEN       = os.getenv("TOKEN")
+DAILY_MONEY     = 500_000   # 출석 보상
+SALARY_AMOUNT   = 100_000   # 월급
+SALARY_COOLDOWN = 10        # 월급 쿨타임(초)
+
+salary_cd: dict[int, float] = {}
 
 intents = discord.Intents.all()
-bot = commands.Bot(command_prefix="!", intents=intents)
+bot     = commands.Bot(command_prefix="!", intents=intents, help_command=None)
 
-# ================== DB ==================
-DB = sqlite3.connect("bot.db", check_same_thread=False)
-CUR = DB.cursor()
-
-CUR.execute("CREATE TABLE IF NOT EXISTS money (uid INTEGER PRIMARY KEY, bal INTEGER)")
-CUR.execute("CREATE TABLE IF NOT EXISTS attendance (uid INTEGER PRIMARY KEY, date TEXT)")
-DB.commit()
-
-# ================== KEEP ALIVE - Render 최적화 ==================
+# ================== KEEP ALIVE ==================
 app = Flask(__name__)
 
 @app.route("/")
-def home():
-    return "Quabot Economy System - ONLINE"
+def home(): return "Economy & Stock Bot - ONLINE", 200
 
 @app.route("/ping")
 def ping():
     return jsonify({
         "status": "alive",
         "timestamp": datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
-        "service": "quabot"
+        "service": "economy-stock"
     })
 
 @app.route("/health")
-def health():
-    return "OK", 200
+def health(): return "OK", 200
 
 def keep_alive():
     port = int(os.environ.get("PORT", 10000))
-    print(f"🚀 Keep-Alive Server Started on port {port}")
+    print(f"🚀 Keep-Alive 서버 시작 (port {port})")
     Thread(
-        target=lambda: app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False),
+        target=lambda: app.run(host="0.0.0.0", port=port,
+                               debug=False, use_reloader=False),
         daemon=True
     ).start()
 
-# ================== ECONOMY CONFIG ==================
-SALARY_AMOUNT = 100000
-SALARY_COOLDOWN = 10      # 초 단위
-ATTENDANCE_AMOUNT = 500000
+# ================== DB ==================
+conn = sqlite3.connect("economy_stock.db", check_same_thread=False)
+cur  = conn.cursor()
 
-salary_cd = {}
+def init_db():
+    # 경제
+    cur.execute("""CREATE TABLE IF NOT EXISTS economy (
+        uid        INTEGER PRIMARY KEY,
+        money      INTEGER DEFAULT 0,
+        last_daily INTEGER DEFAULT 0
+    )""")
+    # 주식 시세
+    cur.execute("""CREATE TABLE IF NOT EXISTS stocks (
+        name  TEXT PRIMARY KEY,
+        price INTEGER
+    )""")
+    # 보유 포트폴리오
+    cur.execute("""CREATE TABLE IF NOT EXISTS portfolio (
+        uid       INTEGER,
+        stock     TEXT,
+        amount    INTEGER,
+        buy_price INTEGER,
+        PRIMARY KEY (uid, stock)
+    )""")
+    conn.commit()
+
+    # 기본 주식 데이터 (이미 있으면 무시)
+    DEFAULT_STOCKS = {
+        "Pollux전자": 10_000,
+        "Qua게임즈":  50_000,
+        "냥냥코인":    1_000,
+        "디코테크":   75_000,
+        "Render엔터": 30_000,
+    }
+    for name, price in DEFAULT_STOCKS.items():
+        cur.execute("INSERT OR IGNORE INTO stocks VALUES (?,?)", (name, price))
+    conn.commit()
+
+# ================== EMBED HELPERS ==================
+C = {
+    "gold":    0xF1C40F,
+    "green":   0x2ECC71,
+    "red":     0xE74C3C,
+    "blue":    0x3498DB,
+    "purple":  0x9B59B6,
+    "orange":  0xE67E22,
+    "brand":   0x5865F2,
+}
+
+def _e(title, desc="", color=0x5865F2, footer="경제·주식 시스템"):
+    e = discord.Embed(title=title, description=desc, color=color,
+                      timestamp=datetime.datetime.utcnow())
+    e.set_footer(text=footer)
+    return e
+
+def ok(t, d=""):  return _e(f"✅  {t}", d, C["green"])
+def err(t, d=""): return _e(f"❌  {t}", d, C["red"])
 
 # ================== ECONOMY FUNCTIONS ==================
-def money(uid):
-    CUR.execute("SELECT bal FROM money WHERE uid=?", (uid,))
-    r = CUR.fetchone()
-    return r[0] if r else 0
+def eco_get(uid: int) -> int:
+    cur.execute("SELECT money FROM economy WHERE uid=?", (uid,))
+    r = cur.fetchone(); return r[0] if r else 0
 
-def set_money(uid, v):
-    CUR.execute("REPLACE INTO money VALUES (?,?)", (uid, max(v, 0)))
-    DB.commit()
+def eco_set(uid: int, amount: int):
+    amount = max(0, amount)
+    cur.execute(
+        "INSERT INTO economy (uid, money) VALUES (?,?) "
+        "ON CONFLICT(uid) DO UPDATE SET money=excluded.money",
+        (uid, amount)
+    ); conn.commit()
 
-def add_money(uid, v):
-    set_money(uid, money(uid) + v)
+def eco_add(uid: int, amount: int): eco_set(uid, eco_get(uid) + amount)
+def eco_sub(uid: int, amount: int): eco_set(uid, eco_get(uid) - amount)
 
-def remove_money(uid, v):
-    set_money(uid, money(uid) - v)
+def eco_get_daily(uid: int) -> int:
+    cur.execute("SELECT last_daily FROM economy WHERE uid=?", (uid,))
+    r = cur.fetchone(); return r[0] if r else 0
 
-def today():
-    return (datetime.datetime.utcnow() + datetime.timedelta(hours=9)).strftime("%Y-%m-%d")
+def eco_set_daily(uid: int, ts: int):
+    cur.execute(
+        "INSERT INTO economy (uid, last_daily) VALUES (?,?) "
+        "ON CONFLICT(uid) DO UPDATE SET last_daily=excluded.last_daily",
+        (uid, ts)
+    ); conn.commit()
 
-# ================== COMMANDS ==================
+# ================== STOCK FUNCTIONS ==================
+def stock_price(name: str) -> int | None:
+    cur.execute("SELECT price FROM stocks WHERE name=?", (name,))
+    r = cur.fetchone(); return r[0] if r else None
 
-@bot.tree.command(name="잔액", description="잔액을 확인합니다.")
-async def balance(i: discord.Interaction, user: discord.Member = None):
-    user = user or i.user
-    await i.response.send_message(
-        embed=discord.Embed(
-            title="💰 잔액 확인",
-            description=f"{user.mention}\n**잔액**: `{money(user.id):,}원`",
-            color=0x2ecc71
-        )
+def stock_set_price(name: str, price: int):
+    cur.execute("UPDATE stocks SET price=? WHERE name=?", (max(1, price), name))
+    conn.commit()
+
+def portfolio_get(uid: int, stock: str) -> tuple[int, int]:
+    """(보유량, 평균매입가) 반환"""
+    cur.execute(
+        "SELECT amount, buy_price FROM portfolio WHERE uid=? AND stock=?",
+        (uid, stock)
     )
+    r = cur.fetchone(); return (r[0], r[1]) if r else (0, 0)
 
-@bot.tree.command(name="송금", description="다른 유저에게 돈을 송금합니다.")
-async def transfer(i: discord.Interaction, user: discord.Member, amount: int):
-    if user.bot or user.id == i.user.id:
-        return await i.response.send_message("❌ 자신에게는 송금할 수 없습니다.", ephemeral=True)
-    if amount <= 0:
-        return await i.response.send_message("❌ 1원 이상만 송금 가능합니다.", ephemeral=True)
-    if money(i.user.id) < amount:
-        return await i.response.send_message("❌ 잔액이 부족합니다.", ephemeral=True)
+def stock_buy(uid: int, stock: str, amount: int) -> tuple[bool, str | int]:
+    price = stock_price(stock)
+    if price is None: return False, "존재하지 않는 종목입니다."
+    total = price * amount
+    if eco_get(uid) < total: return False, "잔액이 부족합니다."
 
-    remove_money(i.user.id, amount)
-    add_money(user.id, amount)
+    eco_sub(uid, total)
+    owned, avg = portfolio_get(uid, stock)
+    new_amount = owned + amount
+    new_avg = price if owned == 0 else int((owned * avg + amount * price) / new_amount)
 
-    await i.response.send_message(
-        embed=discord.Embed(
-            title="💸 송금 완료",
-            description=f"{i.user.mention} → {user.mention}\n**금액**: `{amount:,}원`",
-            color=0x3498db
+    cur.execute(
+        "INSERT OR REPLACE INTO portfolio VALUES (?,?,?,?)",
+        (uid, stock, new_amount, new_avg)
+    ); conn.commit()
+    return True, total
+
+def stock_sell(uid: int, stock: str, amount: int) -> tuple[bool, str | int]:
+    owned, _ = portfolio_get(uid, stock)
+    if owned < amount: return False, "보유 수량이 부족합니다."
+
+    price = stock_price(stock)
+    total = price * amount
+    eco_add(uid, total)
+
+    remain = owned - amount
+    if remain <= 0:
+        cur.execute("DELETE FROM portfolio WHERE uid=? AND stock=?", (uid, stock))
+    else:
+        cur.execute(
+            "UPDATE portfolio SET amount=? WHERE uid=? AND stock=?",
+            (remain, uid, stock)
         )
-    )
+    conn.commit()
+    return True, total
 
-@bot.tree.command(name="출석", description="매일 출석 체크하고 보상을 받습니다.")
-async def attendance(i: discord.Interaction):
-    CUR.execute("SELECT date FROM attendance WHERE uid=?", (i.user.id,))
-    r = CUR.fetchone()
+# ================== 자동 주가 변동 루프 ==================
+async def stock_loop():
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        await asyncio.sleep(300)  # 5분마다 변동
+        cur.execute("SELECT name, price FROM stocks")
+        for name, old_price in cur.fetchall():
+            pct       = random.uniform(-3.0, 3.0)
+            new_price = max(1, int(old_price * (1 + pct / 100)))
+            stock_set_price(name, new_price)
+            print(f"[주가변동] {name}: {old_price:,} → {new_price:,} ({pct:+.2f}%)")
 
-    if r and r[0] == today():
-        return await i.response.send_message("❌ 오늘 이미 출석하셨습니다.", ephemeral=True)
+# ================== 홀짝 버튼 View ==================
+class OddEvenView(discord.ui.View):
+    def __init__(self, owner_id: int, bet: int):
+        super().__init__(timeout=60)
+        self.owner_id = owner_id
+        self.bet      = bet
 
-    CUR.execute("REPLACE INTO attendance VALUES (?,?)", (i.user.id, today()))
-    DB.commit()
-    add_money(i.user.id, ATTENDANCE_AMOUNT)
+    async def _play(self, itx: discord.Interaction, choice: str):
+        if itx.user.id != self.owner_id:
+            return await itx.response.send_message(
+                embed=err("다른 사람의 게임입니다."), ephemeral=True
+            )
+        num    = random.randint(1, 10)
+        result = "짝" if num % 2 == 0 else "홀"
+        for child in self.children:
+            child.disabled = True
+        if choice == result:
+            eco_add(itx.user.id, self.bet)
+            e = _e(f"🎉  홀짝 승리! (+{self.bet:,}원)",
+                   f"숫자 **{num}** ({result}) — 배팅 `{self.bet:,}원` 획득!",
+                   C["green"])
+        else:
+            eco_sub(itx.user.id, self.bet)
+            e = _e(f"😢  홀짝 패배 (-{self.bet:,}원)",
+                   f"숫자 **{num}** ({result}) — 배팅 `{self.bet:,}원` 차감",
+                   C["red"])
+        e.set_footer(text=f"현재 잔액: {eco_get(itx.user.id):,}원")
+        await itx.response.edit_message(embed=e, view=self)
 
-    await i.response.send_message(
-        embed=discord.Embed(
-            title="📅 출석 완료!",
-            description=f"`{ATTENDANCE_AMOUNT:,}원`이 지급되었습니다!",
-            color=0x57f287
+    @discord.ui.button(label="홀", emoji="🔵", style=discord.ButtonStyle.blurple)
+    async def odd(self, itx: discord.Interaction, _: discord.ui.Button):
+        await self._play(itx, "홀")
+
+    @discord.ui.button(label="짝", emoji="🔴", style=discord.ButtonStyle.danger)
+    async def even(self, itx: discord.Interaction, _: discord.ui.Button):
+        await self._play(itx, "짝")
+
+# ============================================================
+# =====================  SLASH COMMANDS  =====================
+# ============================================================
+
+# ── 경제 ──
+
+@bot.tree.command(name="출석", description="하루 1회 출석 보상을 받습니다.")
+async def cmd_daily(itx: discord.Interaction):
+    now  = int(time.time())
+    last = eco_get_daily(itx.user.id)
+    if now - last < 86400:
+        remain = 86400 - (now - last)
+        h, m = remain // 3600, (remain % 3600) // 60
+        return await itx.response.send_message(
+            embed=err("이미 출석 완료", f"**{h}시간 {m}분** 후 다시 가능합니다."), ephemeral=True
         )
-    )
+    eco_add(itx.user.id, DAILY_MONEY)
+    eco_set_daily(itx.user.id, now)
+    await itx.response.send_message(embed=ok(
+        "출석 완료!",
+        f"💰 **{DAILY_MONEY:,}원** 지급!\n현재 잔액: **`{eco_get(itx.user.id):,}원`**"
+    ))
 
 @bot.tree.command(name="월급", description="월급을 받습니다. (쿨타임 10초)")
-async def salary(i: discord.Interaction):
-    now = datetime.datetime.utcnow().timestamp()
-    last = salary_cd.get(i.user.id, 0)
-
+async def cmd_salary(itx: discord.Interaction):
+    now  = time.time()
+    last = salary_cd.get(itx.user.id, 0.0)
     if now - last < SALARY_COOLDOWN:
         remain = int(SALARY_COOLDOWN - (now - last))
-        return await i.response.send_message(f"⏳ {remain}초 후에 다시 받을 수 있습니다.", ephemeral=True)
-
-    salary_cd[i.user.id] = now
-    add_money(i.user.id, SALARY_AMOUNT)
-
-    await i.response.send_message(
-        embed=discord.Embed(
-            title="💼 월급 지급",
-            description=f"`{SALARY_AMOUNT:,}원`이 지급되었습니다!",
-            color=0x9b59b6
+        return await itx.response.send_message(
+            embed=err("쿨타임", f"**{remain}초** 후 다시 받을 수 있습니다."), ephemeral=True
         )
+    salary_cd[itx.user.id] = now
+    eco_add(itx.user.id, SALARY_AMOUNT)
+    await itx.response.send_message(embed=_e(
+        "💼  월급 지급",
+        f"`{SALARY_AMOUNT:,}원` 지급!\n현재 잔액: **`{eco_get(itx.user.id):,}원`**",
+        C["purple"]
+    ))
+
+@bot.tree.command(name="잔액", description="보유 금액을 확인합니다.")
+async def cmd_balance(itx: discord.Interaction, 유저: discord.Member = None):
+    user = 유저 or itx.user
+    e = discord.Embed(title="💰  잔액 확인", color=C["gold"],
+                      timestamp=datetime.datetime.utcnow())
+    e.set_thumbnail(url=user.display_avatar.url)
+    e.add_field(name="👤  유저",      value=user.mention,             inline=True)
+    e.add_field(name="💵  보유 금액", value=f"`{eco_get(user.id):,}원`", inline=True)
+    e.set_footer(text="경제·주식 시스템")
+    await itx.response.send_message(embed=e)
+
+@bot.tree.command(name="송금", description="다른 유저에게 돈을 송금합니다.")
+async def cmd_transfer(itx: discord.Interaction, 유저: discord.Member, 금액: int):
+    if 유저.bot or 유저.id == itx.user.id:
+        return await itx.response.send_message(
+            embed=err("송금 불가", "자신 또는 봇에게는 송금할 수 없습니다."), ephemeral=True
+        )
+    if 금액 <= 0:
+        return await itx.response.send_message(
+            embed=err("금액 오류", "1원 이상 입력하세요."), ephemeral=True
+        )
+    if eco_get(itx.user.id) < 금액:
+        return await itx.response.send_message(
+            embed=err("잔액 부족", f"현재 잔액: `{eco_get(itx.user.id):,}원`"), ephemeral=True
+        )
+    eco_sub(itx.user.id, 금액)
+    eco_add(유저.id, 금액)
+    e = ok("송금 완료", f"{itx.user.mention} → {유저.mention}\n금액: **`{금액:,}원`**")
+    e.add_field(name="💳  내 잔액", value=f"`{eco_get(itx.user.id):,}원`", inline=True)
+    await itx.response.send_message(embed=e)
+
+@bot.tree.command(name="홀짝", description="홀짝 도박 게임 (버튼 방식)")
+async def cmd_odd_even(itx: discord.Interaction, 금액: int):
+    if 금액 <= 0:
+        return await itx.response.send_message(
+            embed=err("금액 오류", "1원 이상 입력하세요."), ephemeral=True
+        )
+    if eco_get(itx.user.id) < 금액:
+        return await itx.response.send_message(
+            embed=err("잔액 부족", f"현재 잔액: `{eco_get(itx.user.id):,}원`"), ephemeral=True
+        )
+    e = _e("🎲  홀짝 게임",
+           f"배팅 금액: **`{금액:,}원`**\n홀 또는 짝을 선택하세요!",
+           C["brand"])
+    e.set_footer(text=f"현재 잔액: {eco_get(itx.user.id):,}원")
+    await itx.response.send_message(embed=e, view=OddEvenView(itx.user.id, 금액))
+
+@bot.tree.command(name="돈순위", description="서버 재산 순위 TOP 10")
+async def cmd_money_rank(itx: discord.Interaction):
+    cur.execute("SELECT uid, money FROM economy ORDER BY money DESC LIMIT 10")
+    rows = cur.fetchall()
+    if not rows:
+        return await itx.response.send_message(
+            embed=_e("ℹ️  데이터 없음", "아직 경제 활동 기록이 없습니다.", C["blue"]), ephemeral=True
+        )
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    desc = "\n".join(
+        f"{medals.get(i, f'`{i:2d}.`')} <@{uid}> — **`{money:,}원`**"
+        for i, (uid, money) in enumerate(rows, 1)
+    )
+    await itx.response.send_message(embed=_e("🏆  재산 순위 TOP 10", desc, C["gold"]))
+
+# ── 주식 ──
+
+@bot.tree.command(name="주식목록", description="현재 주식 시세를 확인합니다.")
+async def cmd_stock_list(itx: discord.Interaction):
+    cur.execute("SELECT name, price FROM stocks ORDER BY name")
+    rows = cur.fetchall()
+    desc = "\n".join(f"📈 **{name}** ─ `{price:,}원`" for name, price in rows)
+    await itx.response.send_message(
+        embed=_e("📊  주식 시장", desc, C["blue"])
     )
 
-@bot.tree.command(name="홀짝", description="홀짝 게임으로 돈을 벌어보세요!")
-async def odd_even(i: discord.Interaction, choice: str, bet: int):
-    if bet <= 0:
-        return await i.response.send_message("❌ 베팅 금액은 1원 이상이어야 합니다.", ephemeral=True)
-    if money(i.user.id) < bet:
-        return await i.response.send_message("❌ 잔액이 부족합니다.", ephemeral=True)
+@bot.tree.command(name="주식구매", description="주식을 구매합니다.")
+async def cmd_stock_buy(itx: discord.Interaction, 종목: str, 수량: int):
+    if 수량 <= 0:
+        return await itx.response.send_message(
+            embed=err("수량 오류", "1주 이상 입력하세요."), ephemeral=True
+        )
+    ok_flag, result = stock_buy(itx.user.id, 종목, 수량)
+    if not ok_flag:
+        return await itx.response.send_message(embed=err("구매 실패", result), ephemeral=True)
+    price = stock_price(종목)
+    e = _e("📈  주식 구매 완료",
+           f"**종목:** {종목}\n**수량:** {수량}주\n**단가:** `{price:,}원`\n**합계:** `{result:,}원`",
+           C["green"])
+    e.set_footer(text=f"현재 잔액: {eco_get(itx.user.id):,}원")
+    await itx.response.send_message(embed=e)
 
-    num = random.randint(1, 100)
-    result = "홀" if num % 2 == 1 else "짝"
-    win = (choice.lower() == result)
+@bot.tree.command(name="주식판매", description="주식을 판매합니다.")
+async def cmd_stock_sell(itx: discord.Interaction, 종목: str, 수량: int):
+    if 수량 <= 0:
+        return await itx.response.send_message(
+            embed=err("수량 오류", "1주 이상 입력하세요."), ephemeral=True
+        )
+    ok_flag, result = stock_sell(itx.user.id, 종목, 수량)
+    if not ok_flag:
+        return await itx.response.send_message(embed=err("판매 실패", result), ephemeral=True)
+    e = _e("💸  주식 판매 완료",
+           f"**종목:** {종목}\n**수량:** {수량}주\n**판매 금액:** `{result:,}원`",
+           C["orange"])
+    e.set_footer(text=f"현재 잔액: {eco_get(itx.user.id):,}원")
+    await itx.response.send_message(embed=e)
 
-    if win:
-        reward = bet * 2
-        add_money(i.user.id, reward)
-        text = f"🎉 **승리!**\n숫자: `{num}` ({result})\n`+{reward:,}원`"
-        color = 0x2ecc71
-    else:
-        remove_money(i.user.id, bet)
-        text = f"💥 **패배...**\n숫자: `{num}` ({result})\n`- {bet:,}원`"
-        color = 0xe74c3c
-
-    await i.response.send_message(
-        embed=discord.Embed(title="🎲 홀짝 게임", description=text, color=color)
+@bot.tree.command(name="내주식", description="보유한 주식을 확인합니다.")
+async def cmd_my_stock(itx: discord.Interaction):
+    cur.execute(
+        "SELECT stock, amount, buy_price FROM portfolio WHERE uid=? ORDER BY stock",
+        (itx.user.id,)
     )
+    rows = cur.fetchall()
+    if not rows:
+        return await itx.response.send_message(
+            embed=_e("📭  보유 주식 없음", "보유 중인 주식이 없습니다.", C["blue"]), ephemeral=True
+        )
+    desc         = ""
+    total_asset  = 0
+    for stock, amount, avg in rows:
+        current = stock_price(stock) or 0
+        asset   = current * amount
+        profit  = ((current - avg) / avg * 100) if avg else 0
+        total_asset += asset
+        emoji = "📈" if profit >= 0 else "📉"
+        desc += (
+            f"{emoji} **{stock}**\n"
+            f"> 보유: `{amount}주` | 평균가: `{avg:,}원` | 현재가: `{current:,}원`\n"
+            f"> 수익률: `{profit:+.2f}%` | 평가액: `{asset:,}원`\n\n"
+        )
+    e = _e(f"💼  {itx.user.display_name}의 주식", desc, C["gold"])
+    e.set_thumbnail(url=itx.user.display_avatar.url)
+    e.set_footer(text=f"총 주식 자산: {total_asset:,}원")
+    await itx.response.send_message(embed=e)
 
-# ================== ON_READY ==================
+@bot.tree.command(name="주식랭킹", description="현금+주식 합산 자산 랭킹 TOP 10")
+async def cmd_stock_rank(itx: discord.Interaction):
+    cur.execute("SELECT uid, money FROM economy")
+    ranking = []
+    for uid, cash in cur.fetchall():
+        total = cash
+        cur.execute("SELECT stock, amount FROM portfolio WHERE uid=?", (uid,))
+        for stock, amount in cur.fetchall():
+            p = stock_price(stock) or 0
+            total += p * amount
+        ranking.append((uid, total))
+    ranking.sort(key=lambda x: x[1], reverse=True)
+    if not ranking:
+        return await itx.response.send_message(
+            embed=_e("ℹ️  데이터 없음", "아직 자산 기록이 없습니다.", C["blue"]), ephemeral=True
+        )
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    desc = "\n".join(
+        f"{medals.get(i, f'`{i:2d}.`')} <@{uid}> ─ **`{total:,}원`**"
+        for i, (uid, total) in enumerate(ranking[:10], 1)
+    )
+    await itx.response.send_message(embed=_e("🏆  주식 자산 랭킹 TOP 10", desc, C["orange"]))
+
+# ============================================================
+# ====================  PREFIX COMMANDS  =====================
+# ============================================================
+
+@bot.command(name="출석", aliases=["daily"])
+async def pfx_daily(ctx: commands.Context):
+    now  = int(time.time())
+    last = eco_get_daily(ctx.author.id)
+    if now - last < 86400:
+        remain = 86400 - (now - last)
+        h, m = remain // 3600, (remain % 3600) // 60
+        return await ctx.send(embed=err("이미 출석 완료", f"**{h}시간 {m}분** 후 다시 가능합니다."))
+    eco_add(ctx.author.id, DAILY_MONEY)
+    eco_set_daily(ctx.author.id, now)
+    await ctx.send(embed=ok(
+        "출석 완료!",
+        f"💰 **{DAILY_MONEY:,}원** 지급!\n현재 잔액: **`{eco_get(ctx.author.id):,}원`**"
+    ))
+
+@bot.command(name="월급", aliases=["salary"])
+async def pfx_salary(ctx: commands.Context):
+    now  = time.time()
+    last = salary_cd.get(ctx.author.id, 0.0)
+    if now - last < SALARY_COOLDOWN:
+        remain = int(SALARY_COOLDOWN - (now - last))
+        return await ctx.send(embed=err("쿨타임", f"**{remain}초** 후 다시 받을 수 있습니다."))
+    salary_cd[ctx.author.id] = now
+    eco_add(ctx.author.id, SALARY_AMOUNT)
+    await ctx.send(embed=_e(
+        "💼  월급 지급",
+        f"`{SALARY_AMOUNT:,}원` 지급!\n현재 잔액: **`{eco_get(ctx.author.id):,}원`**",
+        C["purple"]
+    ))
+
+@bot.command(name="잔액", aliases=["돈", "balance"])
+async def pfx_balance(ctx: commands.Context, 유저: discord.Member = None):
+    user = 유저 or ctx.author
+    e = discord.Embed(title="💰  잔액 확인", color=C["gold"],
+                      timestamp=datetime.datetime.utcnow())
+    e.set_thumbnail(url=user.display_avatar.url)
+    e.add_field(name="👤  유저",      value=user.mention,               inline=True)
+    e.add_field(name="💵  보유 금액", value=f"`{eco_get(user.id):,}원`", inline=True)
+    e.set_footer(text="경제·주식 시스템")
+    await ctx.send(embed=e)
+
+@bot.command(name="송금", aliases=["transfer"])
+async def pfx_transfer(ctx: commands.Context, 유저: discord.Member, 금액: int):
+    if 유저.bot or 유저.id == ctx.author.id:
+        return await ctx.send(embed=err("송금 불가", "자신 또는 봇에게는 송금할 수 없습니다."))
+    if 금액 <= 0:
+        return await ctx.send(embed=err("금액 오류", "1원 이상 입력하세요."))
+    if eco_get(ctx.author.id) < 금액:
+        return await ctx.send(embed=err("잔액 부족", f"현재 잔액: `{eco_get(ctx.author.id):,}원`"))
+    eco_sub(ctx.author.id, 금액)
+    eco_add(유저.id, 금액)
+    e = ok("송금 완료", f"{ctx.author.mention} → {유저.mention}\n금액: **`{금액:,}원`**")
+    e.add_field(name="💳  내 잔액", value=f"`{eco_get(ctx.author.id):,}원`", inline=True)
+    await ctx.send(embed=e)
+
+@bot.command(name="홀짝", aliases=["oddeven"])
+async def pfx_odd_even(ctx: commands.Context, 금액: int):
+    if 금액 <= 0:
+        return await ctx.send(embed=err("금액 오류", "1원 이상 입력하세요."))
+    if eco_get(ctx.author.id) < 금액:
+        return await ctx.send(embed=err("잔액 부족", f"현재 잔액: `{eco_get(ctx.author.id):,}원`"))
+    e = _e("🎲  홀짝 게임",
+           f"배팅 금액: **`{금액:,}원`**\n홀 또는 짝을 선택하세요!",
+           C["brand"])
+    e.set_footer(text=f"현재 잔액: {eco_get(ctx.author.id):,}원")
+    await ctx.send(embed=e, view=OddEvenView(ctx.author.id, 금액))
+
+@bot.command(name="돈순위", aliases=["moneyrank"])
+async def pfx_money_rank(ctx: commands.Context):
+    cur.execute("SELECT uid, money FROM economy ORDER BY money DESC LIMIT 10")
+    rows = cur.fetchall()
+    if not rows:
+        return await ctx.send(embed=_e("ℹ️  데이터 없음", "아직 경제 활동 기록이 없습니다.", C["blue"]))
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    desc = "\n".join(
+        f"{medals.get(i, f'`{i:2d}.`')} <@{uid}> — **`{money:,}원`**"
+        for i, (uid, money) in enumerate(rows, 1)
+    )
+    await ctx.send(embed=_e("🏆  재산 순위 TOP 10", desc, C["gold"]))
+
+@bot.command(name="주식목록", aliases=["stocks"])
+async def pfx_stock_list(ctx: commands.Context):
+    cur.execute("SELECT name, price FROM stocks ORDER BY name")
+    rows = cur.fetchall()
+    desc = "\n".join(f"📈 **{name}** ─ `{price:,}원`" for name, price in rows)
+    await ctx.send(embed=_e("📊  주식 시장", desc, C["blue"]))
+
+@bot.command(name="주식구매", aliases=["buy"])
+async def pfx_stock_buy(ctx: commands.Context, 종목: str, 수량: int):
+    if 수량 <= 0:
+        return await ctx.send(embed=err("수량 오류", "1주 이상 입력하세요."))
+    ok_flag, result = stock_buy(ctx.author.id, 종목, 수량)
+    if not ok_flag:
+        return await ctx.send(embed=err("구매 실패", result))
+    price = stock_price(종목)
+    e = _e("📈  주식 구매 완료",
+           f"**종목:** {종목}\n**수량:** {수량}주\n**단가:** `{price:,}원`\n**합계:** `{result:,}원`",
+           C["green"])
+    e.set_footer(text=f"현재 잔액: {eco_get(ctx.author.id):,}원")
+    await ctx.send(embed=e)
+
+@bot.command(name="주식판매", aliases=["sell"])
+async def pfx_stock_sell(ctx: commands.Context, 종목: str, 수량: int):
+    if 수량 <= 0:
+        return await ctx.send(embed=err("수량 오류", "1주 이상 입력하세요."))
+    ok_flag, result = stock_sell(ctx.author.id, 종목, 수량)
+    if not ok_flag:
+        return await ctx.send(embed=err("판매 실패", result))
+    e = _e("💸  주식 판매 완료",
+           f"**종목:** {종목}\n**수량:** {수량}주\n**판매 금액:** `{result:,}원`",
+           C["orange"])
+    e.set_footer(text=f"현재 잔액: {eco_get(ctx.author.id):,}원")
+    await ctx.send(embed=e)
+
+@bot.command(name="내주식", aliases=["portfolio"])
+async def pfx_my_stock(ctx: commands.Context):
+    cur.execute(
+        "SELECT stock, amount, buy_price FROM portfolio WHERE uid=? ORDER BY stock",
+        (ctx.author.id,)
+    )
+    rows = cur.fetchall()
+    if not rows:
+        return await ctx.send(embed=_e("📭  보유 주식 없음", "보유 중인 주식이 없습니다.", C["blue"]))
+    desc        = ""
+    total_asset = 0
+    for stock, amount, avg in rows:
+        current = stock_price(stock) or 0
+        asset   = current * amount
+        profit  = ((current - avg) / avg * 100) if avg else 0
+        total_asset += asset
+        emoji = "📈" if profit >= 0 else "📉"
+        desc += (
+            f"{emoji} **{stock}**\n"
+            f"> 보유: `{amount}주` | 평균가: `{avg:,}원` | 현재가: `{current:,}원`\n"
+            f"> 수익률: `{profit:+.2f}%` | 평가액: `{asset:,}원`\n\n"
+        )
+    e = _e(f"💼  {ctx.author.display_name}의 주식", desc, C["gold"])
+    e.set_thumbnail(url=ctx.author.display_avatar.url)
+    e.set_footer(text=f"총 주식 자산: {total_asset:,}원")
+    await ctx.send(embed=e)
+
+@bot.command(name="주식랭킹", aliases=["stockrank"])
+async def pfx_stock_rank(ctx: commands.Context):
+    cur.execute("SELECT uid, money FROM economy")
+    ranking = []
+    for uid, cash in cur.fetchall():
+        total = cash
+        cur.execute("SELECT stock, amount FROM portfolio WHERE uid=?", (uid,))
+        for stock, amount in cur.fetchall():
+            p = stock_price(stock) or 0
+            total += p * amount
+        ranking.append((uid, total))
+    ranking.sort(key=lambda x: x[1], reverse=True)
+    if not ranking:
+        return await ctx.send(embed=_e("ℹ️  데이터 없음", "아직 자산 기록이 없습니다.", C["blue"]))
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    desc = "\n".join(
+        f"{medals.get(i, f'`{i:2d}.`')} <@{uid}> ─ **`{total:,}원`**"
+        for i, (uid, total) in enumerate(ranking[:10], 1)
+    )
+    await ctx.send(embed=_e("🏆  주식 자산 랭킹 TOP 10", desc, C["orange"]))
+
+# ============================================================
+# =========================  EVENTS  =========================
+# ============================================================
+
 @bot.event
 async def on_ready():
+    init_db()
     await bot.tree.sync()
-    print(f"✅ {bot.user} 로그인 완료 | Render 경제 시스템 작동 중")
+    bot.loop.create_task(stock_loop())
+    print(f"✅  {bot.user} ({bot.user.id}) 로그인 완료")
+    print("📈  주식 자동 변동 루프 시작 (5분 간격)")
 
-# ================== 실행 ==================
+# ================== RUN ==================
 if __name__ == "__main__":
     keep_alive()
-    bot.run(TOKEN)
+    import asyncio
+    asyncio.run(bot.start(TOKEN))
