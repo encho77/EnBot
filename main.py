@@ -339,59 +339,195 @@ async def cmd_money_rank(itx: discord.Interaction):
 
 # ── 주식 ──
 
-@bot.tree.command(name="주식목록", description="현재 주식 시세를 확인합니다.")
-async def cmd_stock_list(itx: discord.Interaction):
-    cur.execute("SELECT name, price FROM stocks ORDER BY name")
-    rows = cur.fetchall()
-    desc = "\n".join(f"📈 **{name}** ─ `{price:,}원`" for name, price in rows)
-    await itx.response.send_message(
-        embed=_e("📊  주식 시장", desc, C["blue"])
+# ── 수량 입력 모달 ──
+class StockAmountModal(discord.ui.Modal):
+    수량 = discord.ui.TextInput(
+        label="수량 입력",
+        placeholder="구매/판매할 주식 수를 입력하세요",
+        min_length=1, max_length=10
     )
 
-@bot.tree.command(name="주식구매", description="주식을 구매합니다.")
-async def cmd_stock_buy(itx: discord.Interaction, 종목: str, 수량: int):
-    if 수량 <= 0:
-        return await itx.response.send_message(
-            embed=err("수량 오류", "1주 이상 입력하세요."), ephemeral=True
-        )
-    ok_flag, result = stock_buy(itx.user.id, 종목, 수량)
-    if not ok_flag:
-        return await itx.response.send_message(embed=err("구매 실패", result), ephemeral=True)
-    price = stock_price(종목)
-    e = _e("📈  주식 구매 완료",
-           f"**종목:** {종목}\n**수량:** {수량}주\n**단가:** `{price:,}원`\n**합계:** `{result:,}원`",
-           C["green"])
-    e.set_footer(text=f"현재 잔액: {eco_get(itx.user.id):,}원")
-    await itx.response.send_message(embed=e)
+    def __init__(self, action: str, stock_name: str):
+        super().__init__(title=f"{'📈 구매' if action == 'buy' else '💸 판매'} — {stock_name}")
+        self.action     = action
+        self.stock_name = stock_name
 
-@bot.tree.command(name="주식판매", description="주식을 판매합니다.")
-async def cmd_stock_sell(itx: discord.Interaction, 종목: str, 수량: int):
-    if 수량 <= 0:
-        return await itx.response.send_message(
-            embed=err("수량 오류", "1주 이상 입력하세요."), ephemeral=True
-        )
-    ok_flag, result = stock_sell(itx.user.id, 종목, 수량)
-    if not ok_flag:
-        return await itx.response.send_message(embed=err("판매 실패", result), ephemeral=True)
-    e = _e("💸  주식 판매 완료",
-           f"**종목:** {종목}\n**수량:** {수량}주\n**판매 금액:** `{result:,}원`",
-           C["orange"])
-    e.set_footer(text=f"현재 잔액: {eco_get(itx.user.id):,}원")
-    await itx.response.send_message(embed=e)
+    async def on_submit(self, itx: discord.Interaction):
+        try:
+            amount = int(self.수량.value)
+            if amount <= 0: raise ValueError
+        except ValueError:
+            return await itx.response.send_message(
+                embed=err("수량 오류", "1 이상의 정수를 입력하세요."), ephemeral=True
+            )
 
-@bot.tree.command(name="내주식", description="보유한 주식을 확인합니다.")
-async def cmd_my_stock(itx: discord.Interaction):
+        if self.action == "buy":
+            ok_flag, result = stock_buy(itx.user.id, self.stock_name, amount)
+            if not ok_flag:
+                return await itx.response.send_message(embed=err("구매 실패", result), ephemeral=True)
+            price = stock_price(self.stock_name)
+            e = _e("📈  주식 구매 완료",
+                   f"**종목:** {self.stock_name}\n**수량:** {amount}주\n"
+                   f"**단가:** `{price:,}원`\n**합계:** `{result:,}원`",
+                   C["green"])
+        else:
+            ok_flag, result = stock_sell(itx.user.id, self.stock_name, amount)
+            if not ok_flag:
+                return await itx.response.send_message(embed=err("판매 실패", result), ephemeral=True)
+            e = _e("💸  주식 판매 완료",
+                   f"**종목:** {self.stock_name}\n**수량:** {amount}주\n"
+                   f"**판매 금액:** `{result:,}원`",
+                   C["orange"])
+
+        e.set_footer(text=f"현재 잔액: {eco_get(itx.user.id):,}원")
+        await itx.response.send_message(embed=e, ephemeral=True)
+
+# ── 종목 선택 드롭다운 ──
+class StockSelectMenu(discord.ui.Select):
+    def __init__(self, action: str):
+        self.action = action
+        cur.execute("SELECT name, price FROM stocks ORDER BY name")
+        rows = cur.fetchall()
+        options = [
+            discord.SelectOption(
+                label=name,
+                description=f"현재가: {price:,}원",
+                emoji="📈"
+            )
+            for name, price in rows
+        ]
+        label = "구매할 종목을 선택하세요" if action == "buy" else "판매할 종목을 선택하세요"
+        super().__init__(placeholder=label, options=options, min_values=1, max_values=1)
+
+    async def callback(self, itx: discord.Interaction):
+        stock_name = self.values[0]
+        await itx.response.send_modal(StockAmountModal(self.action, stock_name))
+
+class StockSelectView(discord.ui.View):
+    def __init__(self, action: str):
+        super().__init__(timeout=60)
+        self.add_item(StockSelectMenu(action))
+
+# ── 메인 주식 패널 버튼 ──
+class StockPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=120)
+
+    def _market_embed(self) -> discord.Embed:
+        cur.execute("SELECT name, price FROM stocks ORDER BY name")
+        rows = cur.fetchall()
+        desc = "\n".join(f"📈 **{name}** ─ `{price:,}원`" for name, price in rows)
+        e = _e("📊  주식 시장", desc, C["blue"])
+        e.set_footer(text="5분마다 시세가 자동으로 변동됩니다.")
+        return e
+
+    @discord.ui.button(label="구매", emoji="📈", style=discord.ButtonStyle.success)
+    async def buy_btn(self, itx: discord.Interaction, _: discord.ui.Button):
+        await itx.response.send_message(
+            embed=_e("📈  종목 선택", "구매할 종목을 드롭다운에서 선택하세요.", C["green"]),
+            view=StockSelectView("buy"), ephemeral=True
+        )
+
+    @discord.ui.button(label="판매", emoji="💸", style=discord.ButtonStyle.danger)
+    async def sell_btn(self, itx: discord.Interaction, _: discord.ui.Button):
+        # 보유 종목이 있는지 먼저 확인
+        cur.execute("SELECT stock FROM portfolio WHERE uid=?", (itx.user.id,))
+        if not cur.fetchone():
+            return await itx.response.send_message(
+                embed=err("보유 주식 없음", "판매할 주식이 없습니다."), ephemeral=True
+            )
+        await itx.response.send_message(
+            embed=_e("💸  종목 선택", "판매할 종목을 드롭다운에서 선택하세요.", C["orange"]),
+            view=StockSelectView("sell"), ephemeral=True
+        )
+
+    @discord.ui.button(label="내 주식", emoji="💼", style=discord.ButtonStyle.primary)
+    async def my_btn(self, itx: discord.Interaction, _: discord.ui.Button):
+        cur.execute(
+            "SELECT stock, amount, buy_price FROM portfolio WHERE uid=? ORDER BY stock",
+            (itx.user.id,)
+        )
+        rows = cur.fetchall()
+        if not rows:
+            return await itx.response.send_message(
+                embed=_e("📭  보유 주식 없음", "보유 중인 주식이 없습니다.", C["blue"]), ephemeral=True
+            )
+        desc = ""
+        total_asset = 0
+        for stock, amount, avg in rows:
+            current = stock_price(stock) or 0
+            asset   = current * amount
+            profit  = ((current - avg) / avg * 100) if avg else 0
+            total_asset += asset
+            emoji = "📈" if profit >= 0 else "📉"
+            desc += (
+                f"{emoji} **{stock}**\n"
+                f"> 보유: `{amount}주` | 평균가: `{avg:,}원` | 현재가: `{current:,}원`\n"
+                f"> 수익률: `{profit:+.2f}%` | 평가액: `{asset:,}원`\n\n"
+            )
+        e = _e(f"💼  {itx.user.display_name}의 주식", desc, C["gold"])
+        e.set_thumbnail(url=itx.user.display_avatar.url)
+        e.set_footer(text=f"총 주식 자산: {total_asset:,}원")
+        await itx.response.send_message(embed=e, ephemeral=True)
+
+    @discord.ui.button(label="랭킹", emoji="🏆", style=discord.ButtonStyle.secondary)
+    async def rank_btn(self, itx: discord.Interaction, _: discord.ui.Button):
+        cur.execute("SELECT uid, money FROM economy")
+        ranking = []
+        for uid, cash in cur.fetchall():
+            total = cash
+            cur.execute("SELECT stock, amount FROM portfolio WHERE uid=?", (uid,))
+            for stock, amount in cur.fetchall():
+                total += (stock_price(stock) or 0) * amount
+            ranking.append((uid, total))
+        ranking.sort(key=lambda x: x[1], reverse=True)
+        if not ranking:
+            return await itx.response.send_message(
+                embed=_e("ℹ️  데이터 없음", "아직 자산 기록이 없습니다.", C["blue"]), ephemeral=True
+            )
+        medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+        desc = "\n".join(
+            f"{medals.get(i, f'`{i:2d}.`')} <@{uid}> ─ **`{total:,}원`**"
+            for i, (uid, total) in enumerate(ranking[:10], 1)
+        )
+        await itx.response.send_message(
+            embed=_e("🏆  주식 자산 랭킹 TOP 10", desc, C["orange"]), ephemeral=True
+        )
+
+    @discord.ui.button(label="🔄 새로고침", style=discord.ButtonStyle.secondary)
+    async def refresh_btn(self, itx: discord.Interaction, _: discord.ui.Button):
+        await itx.response.edit_message(embed=self._market_embed(), view=self)
+
+@bot.tree.command(name="주식", description="주식 시장을 엽니다. 구매·판매·조회를 버튼으로!")
+async def cmd_stock_panel(itx: discord.Interaction):
+    view = StockPanelView()
+    await itx.response.send_message(embed=view._market_embed(), view=view)
+
+# prefix — 주식목록은 텍스트로도 볼 수 있게 유지, 구매/판매는 패널 안내
+@bot.command(name="주식", aliases=["stocks", "주식목록"])
+async def pfx_stock(ctx: commands.Context):
+    view = StockPanelView()
+    await ctx.send(embed=view._market_embed(), view=view)
+
+@bot.command(name="주식구매", aliases=["buy"])
+async def pfx_stock_buy(ctx: commands.Context):
+    await ctx.send(embed=_e("📈  주식 구매", "`/주식` 또는 `!주식` 명령어로 패널을 열고 **구매** 버튼을 눌러주세요!", C["blue"]))
+
+@bot.command(name="주식판매", aliases=["sell"])
+async def pfx_stock_sell(ctx: commands.Context):
+    await ctx.send(embed=_e("💸  주식 판매", "`/주식` 또는 `!주식` 명령어로 패널을 열고 **판매** 버튼을 눌러주세요!", C["blue"]))
+
+@bot.command(name="내주식", aliases=["portfolio"])
+async def pfx_my_stock(ctx: commands.Context):
     cur.execute(
         "SELECT stock, amount, buy_price FROM portfolio WHERE uid=? ORDER BY stock",
-        (itx.user.id,)
+        (ctx.author.id,)
     )
     rows = cur.fetchall()
     if not rows:
-        return await itx.response.send_message(
-            embed=_e("📭  보유 주식 없음", "보유 중인 주식이 없습니다.", C["blue"]), ephemeral=True
-        )
-    desc         = ""
-    total_asset  = 0
+        return await ctx.send(embed=_e("📭  보유 주식 없음", "보유 중인 주식이 없습니다.", C["blue"]))
+    desc        = ""
+    total_asset = 0
     for stock, amount, avg in rows:
         current = stock_price(stock) or 0
         asset   = current * amount
@@ -403,13 +539,13 @@ async def cmd_my_stock(itx: discord.Interaction):
             f"> 보유: `{amount}주` | 평균가: `{avg:,}원` | 현재가: `{current:,}원`\n"
             f"> 수익률: `{profit:+.2f}%` | 평가액: `{asset:,}원`\n\n"
         )
-    e = _e(f"💼  {itx.user.display_name}의 주식", desc, C["gold"])
-    e.set_thumbnail(url=itx.user.display_avatar.url)
+    e = _e(f"💼  {ctx.author.display_name}의 주식", desc, C["gold"])
+    e.set_thumbnail(url=ctx.author.display_avatar.url)
     e.set_footer(text=f"총 주식 자산: {total_asset:,}원")
-    await itx.response.send_message(embed=e)
+    await ctx.send(embed=e)
 
-@bot.tree.command(name="주식랭킹", description="현금+주식 합산 자산 랭킹 TOP 10")
-async def cmd_stock_rank(itx: discord.Interaction):
+@bot.command(name="주식랭킹", aliases=["stockrank"])
+async def pfx_stock_rank(ctx: commands.Context):
     cur.execute("SELECT uid, money FROM economy")
     ranking = []
     for uid, cash in cur.fetchall():
@@ -421,15 +557,13 @@ async def cmd_stock_rank(itx: discord.Interaction):
         ranking.append((uid, total))
     ranking.sort(key=lambda x: x[1], reverse=True)
     if not ranking:
-        return await itx.response.send_message(
-            embed=_e("ℹ️  데이터 없음", "아직 자산 기록이 없습니다.", C["blue"]), ephemeral=True
-        )
+        return await ctx.send(embed=_e("ℹ️  데이터 없음", "아직 자산 기록이 없습니다.", C["blue"]))
     medals = {1: "🥇", 2: "🥈", 3: "🥉"}
     desc = "\n".join(
         f"{medals.get(i, f'`{i:2d}.`')} <@{uid}> ─ **`{total:,}원`**"
         for i, (uid, total) in enumerate(ranking[:10], 1)
     )
-    await itx.response.send_message(embed=_e("🏆  주식 자산 랭킹 TOP 10", desc, C["orange"]))
+    await ctx.send(embed=_e("🏆  주식 자산 랭킹 TOP 10", desc, C["orange"]))
 
 # ============================================================
 # ====================  PREFIX COMMANDS  =====================
@@ -514,88 +648,6 @@ async def pfx_money_rank(ctx: commands.Context):
         for i, (uid, money) in enumerate(rows, 1)
     )
     await ctx.send(embed=_e("🏆  재산 순위 TOP 10", desc, C["gold"]))
-
-@bot.command(name="주식목록", aliases=["stocks"])
-async def pfx_stock_list(ctx: commands.Context):
-    cur.execute("SELECT name, price FROM stocks ORDER BY name")
-    rows = cur.fetchall()
-    desc = "\n".join(f"📈 **{name}** ─ `{price:,}원`" for name, price in rows)
-    await ctx.send(embed=_e("📊  주식 시장", desc, C["blue"]))
-
-@bot.command(name="주식구매", aliases=["buy"])
-async def pfx_stock_buy(ctx: commands.Context, 종목: str, 수량: int):
-    if 수량 <= 0:
-        return await ctx.send(embed=err("수량 오류", "1주 이상 입력하세요."))
-    ok_flag, result = stock_buy(ctx.author.id, 종목, 수량)
-    if not ok_flag:
-        return await ctx.send(embed=err("구매 실패", result))
-    price = stock_price(종목)
-    e = _e("📈  주식 구매 완료",
-           f"**종목:** {종목}\n**수량:** {수량}주\n**단가:** `{price:,}원`\n**합계:** `{result:,}원`",
-           C["green"])
-    e.set_footer(text=f"현재 잔액: {eco_get(ctx.author.id):,}원")
-    await ctx.send(embed=e)
-
-@bot.command(name="주식판매", aliases=["sell"])
-async def pfx_stock_sell(ctx: commands.Context, 종목: str, 수량: int):
-    if 수량 <= 0:
-        return await ctx.send(embed=err("수량 오류", "1주 이상 입력하세요."))
-    ok_flag, result = stock_sell(ctx.author.id, 종목, 수량)
-    if not ok_flag:
-        return await ctx.send(embed=err("판매 실패", result))
-    e = _e("💸  주식 판매 완료",
-           f"**종목:** {종목}\n**수량:** {수량}주\n**판매 금액:** `{result:,}원`",
-           C["orange"])
-    e.set_footer(text=f"현재 잔액: {eco_get(ctx.author.id):,}원")
-    await ctx.send(embed=e)
-
-@bot.command(name="내주식", aliases=["portfolio"])
-async def pfx_my_stock(ctx: commands.Context):
-    cur.execute(
-        "SELECT stock, amount, buy_price FROM portfolio WHERE uid=? ORDER BY stock",
-        (ctx.author.id,)
-    )
-    rows = cur.fetchall()
-    if not rows:
-        return await ctx.send(embed=_e("📭  보유 주식 없음", "보유 중인 주식이 없습니다.", C["blue"]))
-    desc        = ""
-    total_asset = 0
-    for stock, amount, avg in rows:
-        current = stock_price(stock) or 0
-        asset   = current * amount
-        profit  = ((current - avg) / avg * 100) if avg else 0
-        total_asset += asset
-        emoji = "📈" if profit >= 0 else "📉"
-        desc += (
-            f"{emoji} **{stock}**\n"
-            f"> 보유: `{amount}주` | 평균가: `{avg:,}원` | 현재가: `{current:,}원`\n"
-            f"> 수익률: `{profit:+.2f}%` | 평가액: `{asset:,}원`\n\n"
-        )
-    e = _e(f"💼  {ctx.author.display_name}의 주식", desc, C["gold"])
-    e.set_thumbnail(url=ctx.author.display_avatar.url)
-    e.set_footer(text=f"총 주식 자산: {total_asset:,}원")
-    await ctx.send(embed=e)
-
-@bot.command(name="주식랭킹", aliases=["stockrank"])
-async def pfx_stock_rank(ctx: commands.Context):
-    cur.execute("SELECT uid, money FROM economy")
-    ranking = []
-    for uid, cash in cur.fetchall():
-        total = cash
-        cur.execute("SELECT stock, amount FROM portfolio WHERE uid=?", (uid,))
-        for stock, amount in cur.fetchall():
-            p = stock_price(stock) or 0
-            total += p * amount
-        ranking.append((uid, total))
-    ranking.sort(key=lambda x: x[1], reverse=True)
-    if not ranking:
-        return await ctx.send(embed=_e("ℹ️  데이터 없음", "아직 자산 기록이 없습니다.", C["blue"]))
-    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
-    desc = "\n".join(
-        f"{medals.get(i, f'`{i:2d}.`')} <@{uid}> ─ **`{total:,}원`**"
-        for i, (uid, total) in enumerate(ranking[:10], 1)
-    )
-    await ctx.send(embed=_e("🏆  주식 자산 랭킹 TOP 10", desc, C["orange"]))
 
 # ============================================================
 # =========================  EVENTS  =========================
