@@ -13,8 +13,27 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
+import matplotlib.font_manager as fm
 from discord.ext import commands, tasks
 from flask import Flask, jsonify
+
+# ── 한글 폰트 설정 (차트에 한글이 깨져 나오는 문제 방지) ──
+_KOREAN_FONT_CANDIDATES = ["Malgun Gothic", "NanumGothic", "AppleGothic", "NanumBarunGothic", "Noto Sans CJK KR"]
+
+def _setup_korean_font() -> str | None:
+    available = {f.name for f in fm.fontManager.ttflist}
+    for name in _KOREAN_FONT_CANDIDATES:
+        if name in available:
+            matplotlib.rcParams["font.family"] = name
+            matplotlib.rcParams["axes.unicode_minus"] = False
+            return name
+    matplotlib.rcParams["axes.unicode_minus"] = False
+    return None
+
+_KOREAN_FONT = _setup_korean_font()
+if not _KOREAN_FONT:
+    print("[차트] ⚠️ 한글 폰트를 찾지 못했습니다. 차트의 한글(종목명 등)이 □□□로 깨져 보일 수 있습니다. "
+          "리눅스 배포 환경이라면 `apt-get install -y fonts-nanum` 을 Dockerfile/빌드 스크립트에 추가하고 재배포하세요.")
 
 # ================== CONFIG ==================
 TOKEN           = os.getenv("TOKEN")
@@ -33,6 +52,16 @@ def is_owner(uid: int) -> bool:
     return uid in OWNER_IDS
 
 salary_cd: dict[int, float] = {}
+
+# ⚠️ 수정: init_db()와 restore_default_stocks() 두 곳에 같은 딕셔너리가 중복 정의되어 있어서
+#    한쪽만 수정하면 서로 값이 어긋날 위험이 있었습니다. 상수 하나로 통합했습니다.
+DEFAULT_STOCKS = {
+    "Pollux전자": (10_000, 1_000, 100_000),
+    "Qua게임즈":  (50_000, 5_000, 500_000),
+    "냥냥코인":   (1_000,  100,   10_000),
+    "디코테크":   (75_000, 7_500, 750_000),
+    "Render엔터": (30_000, 3_000, 300_000),
+}
 
 intents = discord.Intents.all()
 bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
@@ -61,7 +90,20 @@ def keep_alive():
     ).start()
 
 # ================== DB ==================
-conn = sqlite3.connect("economy_stock.db", check_same_thread=False)
+# ⚠️ 수정: 상대경로 "economy_stock.db" 그대로 두면 Render/Railway 등 컨테이너 환경에서
+#    재배포·재시작 시 파일시스템이 초기화되어 경제/주식 데이터가 통째로 날아갈 수 있습니다.
+#    DB_PATH 환경변수로 영구 디스크 경로를 지정할 수 있게 하고, 없으면 기존과 동일하게 동작합니다.
+_DB_DEFAULT = "/app/data/economy_stock.db"
+DB_PATH = os.getenv("DB_PATH", _DB_DEFAULT)
+_db_dir = os.path.dirname(DB_PATH)
+if _db_dir and not os.path.exists(_db_dir):
+    try:
+        os.makedirs(_db_dir, exist_ok=True)
+        print(f"[DB] 디렉토리 생성: {_db_dir}")
+    except Exception:
+        DB_PATH = "economy_stock.db"  # 영구 디스크가 없으면 로컬 경로로 폴백
+
+conn = sqlite3.connect(DB_PATH, check_same_thread=False)
 cur = conn.cursor()
 
 def init_db():
@@ -130,13 +172,6 @@ def init_db():
     _safe_alter("stock_history", "change_pct", "REAL DEFAULT 0.0")
 
     # 기본 주식 데이터
-    DEFAULT_STOCKS = {
-        "Pollux전자": (10_000, 1_000, 100_000),
-        "Qua게임즈":  (50_000, 5_000, 500_000),
-        "냥냥코인":   (1_000,  100,   10_000),
-        "디코테크":   (75_000, 7_500, 750_000),
-        "Render엔터": (30_000, 3_000, 300_000),
-    }
     for name, (price, min_p, max_p) in DEFAULT_STOCKS.items():
         cur.execute("""
             INSERT OR IGNORE INTO stocks
@@ -245,6 +280,8 @@ def stock_set_price(name: str, price: int, change_pct: float = 0.0):
     row = cur.fetchone()
     if not row: return
     high, low, min_p, max_p = row
+    min_p = max(1, min_p)              # ⚠️ 0원 이하로 떨어지는 것 방지 (무료 매수 악용 & 0으로 나누기 오류 차단)
+    max_p = max(max_p, min_p + 1)
     price = max(min_p, min(max_p, price))
     cur.execute("""
         UPDATE stocks SET price=?, high_price=?, low_price=?, change_pct=?
@@ -263,7 +300,7 @@ def portfolio_all(uid: int) -> list[dict]:
 
 def stock_buy(uid: int, stock: str, amount: int) -> tuple[bool, str | int]:
     price = stock_price(stock)
-    if price is None: return False, "존재하지 않는 종목입니다."
+    if price is None or price <= 0: return False, "현재 거래할 수 없는 종목입니다."
     total = price * amount
     if eco_get(uid) < total: return False, f"잔액 부족 (필요: `{total:,}원`, 보유: `{eco_get(uid):,}원`)"
     eco_sub(uid, total)
@@ -294,13 +331,6 @@ def stock_sell_all(uid: int, stock: str) -> tuple[bool, str | int]:
     return stock_sell(uid, stock, owned)
 
 def restore_default_stocks():
-    DEFAULT_STOCKS = {
-        "Pollux전자": (10_000, 1_000, 100_000),
-        "Qua게임즈":  (50_000, 5_000, 500_000),
-        "냥냥코인":   (1_000,  100,   10_000),
-        "디코테크":   (75_000, 7_500, 750_000),
-        "Render엔터": (30_000, 3_000, 300_000),
-    }
     for name, (price, min_p, max_p) in DEFAULT_STOCKS.items():
         cur.execute("""
             INSERT OR IGNORE INTO stocks (name, price, min_price, max_price, high_price, low_price)
@@ -403,7 +433,7 @@ def make_stock_chart(stock_name: str) -> io.BytesIO | None:
         spine.set_edgecolor("#3F4147")
     ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda x, _: f"{int(x):,}원"))
     ax.grid(color="#3F4147", linestyle="--", linewidth=0.5, alpha=0.7)
-    change_pct = (prices[-1] - prices[0]) / prices[0] * 100
+    change_pct = ((prices[-1] - prices[0]) / prices[0] * 100) if prices[0] else 0.0
     sign = "▲" if change_pct >= 0 else "▼"
     ax.set_title(f"{stock_name}  {sign} {abs(change_pct):.2f}%",
                  color="white", fontsize=13, fontweight="bold", pad=10)
@@ -1317,9 +1347,13 @@ class AdminStockPriceModal(discord.ui.Modal):
         except (ValueError, OverflowError) as ex:
             return await itx.response.send_message(embed=err("입력 오류", str(ex)), ephemeral=True)
         old = stock_price(self.stock_name); stock_set_price(self.stock_name, price)
-        write_log(itx.user.id, None, f"주식가격설정:{self.stock_name}", price)
+        # ⚠️ 수정: stock_set_price는 종목의 최소/최대 범위로 값을 clamp할 수 있어서
+        #    입력값(price)이 아니라 실제로 반영된 값을 다시 조회해서 보여줘야 정확합니다.
+        new_price = stock_price(self.stock_name)
+        write_log(itx.user.id, None, f"주식가격설정:{self.stock_name}", new_price)
+        note = "" if new_price == price else f"\n⚠️ 설정된 최소/최대 범위를 벗어나 `{new_price:,}원`으로 자동 조정되었습니다."
         await itx.response.send_message(
-            embed=_e("📈  가격 설정", f"**{self.stock_name}** `{old:,}원` → `{price:,}원`", C["orange"], "관리자"),
+            embed=_e("📈  가격 설정", f"**{self.stock_name}** `{old:,}원` → `{new_price:,}원`{note}", C["orange"], "관리자"),
             ephemeral=True
         )
 
@@ -1334,10 +1368,15 @@ class AdminAddStockModal(discord.ui.Modal):
         try:
             price = int(self.초기가격.value)
             if price < 1: raise ValueError
-            min_p = int(self.최소가격.value) if self.최소가격.value else max(1, price//10)
-            max_p = int(self.최대가격.value) if self.최대가격.value else price*10
+            min_p = int(self.최소가격.value) if self.최소가격.value else max(1, price // 10)
+            max_p = int(self.최대가격.value) if self.최대가격.value else price * 10
         except ValueError:
             return await itx.response.send_message(embed=err("입력 오류", "올바른 정수를 입력하세요."), ephemeral=True)
+        # ⚠️ 수정: 최소가를 0 이하로 입력하면 이후 가격이 0원까지 떨어져
+        #    무료로 무한정 매수하는 악용이나 차트의 0으로 나누기 오류로 이어질 수 있어 항상 1원 이상으로 보정
+        min_p = max(1, min_p)
+        max_p = max(max_p, min_p + 1)          # 최대가가 최소가보다 반드시 크도록 보정
+        price = max(min_p, min(max_p, price))  # 초기가도 설정 범위 안으로 보정
         if stock_price(name) is not None:
             return await itx.response.send_message(embed=err("중복", f"**{name}** 은 이미 존재합니다."), ephemeral=True)
         cur.execute("INSERT INTO stocks (name, price, min_price, max_price, high_price, low_price) VALUES (?,?,?,?,?,?)",
@@ -1639,8 +1678,18 @@ async def on_ready():
     await bot.tree.sync()
 
     # ── persistent view 등록 (Interaction Failed 해결 핵심) ──
-    bot.add_view(StockMainView())
-    bot.add_view(OddEvenView(0, 0))
+    # ⚠️ 치명적 버그 수정: OddEvenView는 timeout=60짜리 "일회성 게임" 뷰라서
+    #    discord.py의 View.is_persistent() 조건(timeout=None + 모든 아이템에 custom_id)을
+    #    만족하지 못합니다. 예전 코드처럼 bot.add_view(OddEvenView(0, 0))을 호출하면
+    #    ValueError("View is not persistent...")가 그 자리에서 발생하고,
+    #    그 아래에 있는 stock_loop.start() 가 영원히 실행되지 않습니다.
+    #    (주식 가격이 절대 변하지 않는 버그의 원인이었습니다)
+    #    → OddEvenView는 등록하지 않고 StockMainView만 등록합니다.
+    try:
+        bot.add_view(StockMainView())
+        print("🔘  Persistent view 등록 완료: StockMainView")
+    except Exception as ex:
+        print(f"[Persistent View 등록 오류] {ex}")
 
     # ── stock_loop: 이미 실행 중이면 스킵 ──
     if not stock_loop.is_running():
@@ -1651,7 +1700,6 @@ async def on_ready():
 
     print(f"✅  {bot.user} ({bot.user.id}) 로그인 완료")
     print(f"👑  오너 ID: {', '.join(str(i) for i in OWNER_IDS) if OWNER_IDS else '(미설정)'}")
-    print("🔘  Persistent views registered: StockMainView, OddEvenView")
 
 # ================== RUN ==================
 if __name__ == "__main__":
