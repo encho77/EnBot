@@ -1,0 +1,52 @@
+# ── 환경 변수 / 비밀값 ──────────────────────────────
+# 실제 토큰·ID가 담기는 .env 는 절대 커밋하지 않는다.
+.env
+.env.*
+!.env.example
+
+# ── Python ─────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+sdist/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# ── 가상환경 ───────────────────────────────────────
+.venv/
+venv/
+env/
+ENV/
+
+# ── 로그 / 캐시 / 임시 파일 ─────────────────────────
+*.log
+logs/
+.cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# ── 로컬 DB (SQLite) ───────────────────────────────
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.db-wal
+*.db-shm
+data/
+
+# ── 에디터 / OS ────────────────────────────────────
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
